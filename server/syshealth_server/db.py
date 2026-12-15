@@ -47,6 +47,12 @@ CREATE TABLE IF NOT EXISTS commands (
     updated REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS commands_sys ON commands(system_id, status);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    key_hash TEXT NOT NULL UNIQUE,   -- sha256 of the API key; the key itself is never stored
+    name TEXT NOT NULL,
+    created REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -62,6 +68,10 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(systems)")}
+        if "session_id" not in cols:
+            self.conn.execute("ALTER TABLE systems ADD COLUMN session_id TEXT")
+        self.conn.execute("CREATE INDEX IF NOT EXISTS systems_session ON systems(session_id)")
         self.lock = threading.RLock()
 
     def q(self, sql: str, args: tuple | list = ()) -> list[sqlite3.Row]:

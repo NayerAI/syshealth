@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hmac
+import hashlib
+import secrets
+import uuid
 import json
 import os
 import time
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -23,7 +25,8 @@ from pydantic import BaseModel, Field
 from .db import DB
 
 DATA_DIR = Path(os.environ.get("SYSHEALTH_DATA_DIR", "/data"))
-API_KEY = os.environ.get("SYSHEALTH_API") or os.environ.get("SYSHEALTH_API_KEY") or ""
+# Optional: a key from app.env becomes a ready-made session called "Default".
+LEGACY_KEY = os.environ.get("SYSHEALTH_API") or os.environ.get("SYSHEALTH_API_KEY") or ""
 INTERVAL = float(os.environ.get("SYSHEALTH_INTERVAL", "15"))
 DOWN_AFTER = float(os.environ.get("SYSHEALTH_DOWN_AFTER", str(max(60.0, INTERVAL * 4))))
 RETENTION_DAYS = float(os.environ.get("SYSHEALTH_RETENTION_DAYS", "30"))
@@ -32,6 +35,24 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 db = DB(DATA_DIR / "syshealth.db")
 _waiters: dict[str, asyncio.Event] = {}
+
+
+def _hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _ensure_legacy_session() -> None:
+    if not LEGACY_KEY:
+        return
+    h = _hash(LEGACY_KEY)
+    row = db.one("SELECT id FROM sessions WHERE key_hash=?", (h,))
+    sid = row["id"] if row else str(uuid.uuid4())
+    if not row:
+        db.x("INSERT INTO sessions(id, key_hash, name, created) VALUES (?,?,?,?)", (sid, h, "Default", time.time()))
+    db.x("UPDATE systems SET session_id=? WHERE session_id IS NULL", (sid,))
+
+
+_ensure_legacy_session()
 
 
 @contextlib.asynccontextmanager
@@ -62,11 +83,18 @@ def _loads(s: Optional[str], default: Any = None) -> Any:
         return default
 
 
-def _check_key(key: Optional[str]) -> None:
-    if not API_KEY:
-        raise HTTPException(503, "Server has no SYSHEALTH_API key configured")
-    if not key or not hmac.compare_digest(key.encode(), API_KEY.encode()):
+def _check_key(key: Optional[str]) -> str:
+    """Map an API key to its session id, or reject it."""
+    if not key:
+        raise HTTPException(401, "Missing API key")
+    row = db.one("SELECT id FROM sessions WHERE key_hash=?", (_hash(key.strip()),))
+    if not row:
         raise HTTPException(401, "Invalid API key")
+    return row["id"]
+
+
+def current_session(x_syshealth_key: Optional[str] = Header(None)) -> str:
+    return _check_key(x_syshealth_key)
 
 
 def _status(last_seen: float, now: Optional[float] = None) -> str:
@@ -170,8 +198,8 @@ def queue(system_id: str, kind: str, payload: dict) -> int:
     return cid
 
 
-def _system_or_404(system_id: str):
-    row = db.one("SELECT * FROM systems WHERE id=?", (system_id,))
+def _system_or_404(system_id: str, sid: str):
+    row = db.one("SELECT * FROM systems WHERE id=? AND session_id=?", (system_id, sid))
     if not row:
         raise HTTPException(404, "Unknown system")
     return row
@@ -191,7 +219,7 @@ class Heartbeat(BaseModel):
 
 @app.post("/api/agent/heartbeat")
 def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
-    _check_key(x_syshealth_key)
+    sid = _check_key(x_syshealth_key)
     now = time.time()
     m = hb.metrics or {}
     hostname = (m.get("hostname") or hb.fqdn or hb.id)[:200]
@@ -202,7 +230,12 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
     cpu = m.get("cpu") or {}
     mem = m.get("memory") or {}
     with db.tx() as c:
-        exists = c.execute("SELECT 1 FROM systems WHERE id=?", (hb.id,)).fetchone()
+        exists = c.execute("SELECT session_id FROM systems WHERE id=?", (hb.id,)).fetchone()
+        if exists and exists["session_id"] != sid:
+            # the client was switched to another session's key: start fresh there
+            for t in ("samples", "uptime", "commands"):
+                c.execute(f"DELETE FROM {t} WHERE system_id=?", (hb.id,))
+            c.execute("UPDATE systems SET session_id=?, first_seen=?, display_name=NULL WHERE id=?", (sid, now, hb.id))
         state = json.dumps(m)
         ssh = json.dumps(hb.ssh or {})
         env = json.dumps(hb.env or [])
@@ -211,9 +244,9 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
                       "state=?, ssh=?, env=? WHERE id=?",
                       (hostname, hb.username, hb.client_version, now, state, ssh, env, hb.id))
         else:
-            c.execute("INSERT INTO systems(id, hostname, username, client_version, first_seen, last_seen, "
-                      "state, ssh, env) VALUES (?,?,?,?,?,?,?,?,?)",
-                      (hb.id, hostname, hb.username, hb.client_version, now, now, state, ssh, env))
+            c.execute("INSERT INTO systems(id, session_id, hostname, username, client_version, first_seen, "
+                      "last_seen, state, ssh, env) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                      (hb.id, sid, hostname, hb.username, hb.client_version, now, now, state, ssh, env))
         c.execute("INSERT INTO samples(system_id, ts, cpu, mem, swap, disk, load1, iowait, fd_pct, io_util, "
                   "arc_hit) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                   (hb.id, now, cpu.get("percent"), mem.get("percent"), mem.get("swap_percent"),
@@ -249,7 +282,10 @@ def _take_commands(system_id: str) -> list[dict]:
 
 @app.get("/api/agent/commands")
 async def agent_commands(id: str, wait: float = 25, x_syshealth_key: Optional[str] = Header(None)):
-    _check_key(x_syshealth_key)
+    sid = _check_key(x_syshealth_key)
+    if not db.one("SELECT 1 FROM systems WHERE id=? AND session_id=?", (id, sid)):
+        await asyncio.sleep(min(wait, 5.0))  # not registered yet (no heartbeat) or other session
+        return {"commands": []}
     wait = max(0.0, min(wait, 30.0))
     deadline = time.time() + wait
     while True:
@@ -272,9 +308,10 @@ class CommandResult(BaseModel):
 
 @app.post("/api/agent/commands/{cid}/result")
 def agent_command_result(cid: int, res: CommandResult, x_syshealth_key: Optional[str] = Header(None)):
-    _check_key(x_syshealth_key)
-    db.x("UPDATE commands SET status=?, result=?, updated=? WHERE id=? AND system_id=?",
-         ("done" if res.ok else "failed", res.message[:2000], time.time(), cid, res.id))
+    sid = _check_key(x_syshealth_key)
+    db.x("UPDATE commands SET status=?, result=?, updated=? WHERE id=? AND system_id=? "
+         "AND system_id IN (SELECT id FROM systems WHERE session_id=?)",
+         ("done" if res.ok else "failed", res.message[:2000], time.time(), cid, res.id, sid))
     return {"ok": True}
 
 
@@ -282,13 +319,45 @@ def agent_command_result(cid: int, res: CommandResult, x_syshealth_key: Optional
 @app.get("/api/config")
 def config():
     return {"interval": INTERVAL, "down_after": DOWN_AFTER, "retention_days": RETENTION_DAYS,
-            "api_key_configured": bool(API_KEY), "now": time.time()}
+            "now": time.time()}
+
+
+# -------------------------------------------------------------- sessions
+class SessionIn(BaseModel):
+    name: str = Field("", max_length=80)
+
+
+@app.post("/api/sessions")
+def create_session(body: SessionIn):
+    """Anyone who can reach the dashboard can open a new, empty session."""
+    key = "sh_" + secrets.token_urlsafe(24)
+    sid = str(uuid.uuid4())
+    name = body.name.strip() or "My systems"
+    db.x("INSERT INTO sessions(id, key_hash, name, created) VALUES (?,?,?,?)", (sid, _hash(key), name, time.time()))
+    return {"id": sid, "name": name, "key": key}
+
+
+@app.get("/api/session")
+def get_session(sid: str = Depends(current_session)):
+    r = db.one("SELECT id, name, created FROM sessions WHERE id=?", (sid,))
+    n = db.one("SELECT COUNT(*) AS n FROM systems WHERE session_id=?", (sid,))
+    return {"id": r["id"], "name": r["name"], "created": r["created"], "systems": n["n"]}
+
+
+@app.patch("/api/session")
+def rename_session(body: SessionIn, sid: str = Depends(current_session)):
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "Name can't be empty")
+    db.x("UPDATE sessions SET name=? WHERE id=?", (name, sid))
+    return {"ok": True}
 
 
 @app.get("/api/systems")
-def list_systems():
+def list_systems(sid: str = Depends(current_session)):
     now = time.time()
-    rows = db.q("SELECT * FROM systems ORDER BY COALESCE(display_name, hostname) COLLATE NOCASE")
+    rows = db.q("SELECT * FROM systems WHERE session_id=? ORDER BY COALESCE(display_name, hostname) COLLATE NOCASE",
+                (sid,))
     out = []
     for r in rows:
         s = summary(r, now)
@@ -298,8 +367,8 @@ def list_systems():
 
 
 @app.get("/api/systems/{system_id}")
-def get_system(system_id: str):
-    r = _system_or_404(system_id)
+def get_system(system_id: str, sid: str = Depends(current_session)):
+    r = _system_or_404(system_id, sid)
     now = time.time()
     s = summary(r, now)
     s["state"] = _loads(r["state"], {})
@@ -314,16 +383,16 @@ class SystemPatch(BaseModel):
 
 
 @app.patch("/api/systems/{system_id}")
-def patch_system(system_id: str, patch: SystemPatch):
-    _system_or_404(system_id)
+def patch_system(system_id: str, patch: SystemPatch, sid: str = Depends(current_session)):
+    _system_or_404(system_id, sid)
     name = (patch.display_name or "").strip() or None
     db.x("UPDATE systems SET display_name=? WHERE id=?", (name, system_id))
     return {"ok": True}
 
 
 @app.delete("/api/systems/{system_id}")
-def delete_system(system_id: str):
-    _system_or_404(system_id)
+def delete_system(system_id: str, sid: str = Depends(current_session)):
+    _system_or_404(system_id, sid)
     with db.tx() as c:
         for t in ("samples", "uptime", "commands"):
             c.execute(f"DELETE FROM {t} WHERE system_id=?", (system_id,))
@@ -332,8 +401,9 @@ def delete_system(system_id: str):
 
 
 @app.get("/api/systems/{system_id}/history")
-def history(system_id: str, hours: float = Query(24, gt=0, le=24 * 90), points: int = Query(240, ge=10, le=2000)):
-    _system_or_404(system_id)
+def history(system_id: str, hours: float = Query(24, gt=0, le=24 * 90), points: int = Query(240, ge=10, le=2000),
+            sid: str = Depends(current_session)):
+    _system_or_404(system_id, sid)
     now = time.time()
     start = now - hours * 3600
     bucket = max(1.0, hours * 3600 / points)
@@ -348,10 +418,12 @@ def history(system_id: str, hours: float = Query(24, gt=0, le=24 * 90), points: 
 
 
 @app.get("/api/availability")
-def availability(hours: float = Query(24, gt=0, le=24 * 90), system: Optional[str] = None):
+def availability(hours: float = Query(24, gt=0, le=24 * 90), system: Optional[str] = None,
+                 sid: str = Depends(current_session)):
     now = time.time()
     start = now - hours * 3600
-    sysrows = db.q("SELECT * FROM systems" + (" WHERE id=?" if system else ""), (system,) if system else ())
+    sysrows = db.q("SELECT * FROM systems WHERE session_id=?" + (" AND id=?" if system else ""),
+                   (sid, system) if system else (sid,))
     out = []
     for s in sysrows:
         ivs = db.q("SELECT start, end FROM uptime WHERE system_id=? AND end>=? ORDER BY start",
@@ -390,12 +462,13 @@ def availability(hours: float = Query(24, gt=0, le=24 * 90), system: Optional[st
 
 
 @app.get("/api/commands")
-def list_commands(system: Optional[str] = None, limit: int = Query(50, ge=1, le=500)):
+def list_commands(system: Optional[str] = None, limit: int = Query(50, ge=1, le=500),
+                  sid: str = Depends(current_session)):
     sql = ("SELECT c.*, COALESCE(s.display_name, s.hostname) AS system_name FROM commands c "
-           "LEFT JOIN systems s ON s.id=c.system_id")
-    args: list = []
+           "JOIN systems s ON s.id=c.system_id WHERE s.session_id=?")
+    args: list = [sid]
     if system:
-        sql += " WHERE c.system_id=?"
+        sql += " AND c.system_id=?"
         args.append(system)
     sql += " ORDER BY c.id DESC LIMIT ?"
     args.append(limit)
@@ -410,8 +483,8 @@ def list_commands(system: Optional[str] = None, limit: int = Query(50, ge=1, le=
 
 
 # ----------------------------------------------------------- connections
-def _systems_full() -> list[dict]:
-    rows = db.q("SELECT * FROM systems")
+def _systems_full(sid: str) -> list[dict]:
+    rows = db.q("SELECT * FROM systems WHERE session_id=?", (sid,))
     now = time.time()
     return [{"row": r, "ssh": _loads(r["ssh"], {}) or {}, "status": _status(r["last_seen"], now)} for r in rows]
 
@@ -422,8 +495,8 @@ def _key_brief(k: dict) -> dict:
 
 
 @app.get("/api/graph")
-def graph():
-    systems = _systems_full()
+def graph(sid: str = Depends(current_session)):
+    systems = _systems_full(sid)
     nodes, edges = [], []
     for s in systems:
         r = s["row"]
@@ -446,18 +519,20 @@ def graph():
                               "keys": [_key_brief(k) for k in shared]})
     pending = []
     for r in db.q("SELECT id, system_id, kind, payload, status FROM commands "
-                  "WHERE kind IN ('authorized_key_add','authorized_key_remove') AND status IN ('pending','sent')"):
+                  "WHERE kind IN ('authorized_key_add','authorized_key_remove') AND status IN ('pending','sent') "
+                  "AND system_id IN (SELECT id FROM systems WHERE session_id=?)", (sid,)):
         p = _loads(r["payload"], {})
         pending.append({"id": r["id"], "op": "add" if r["kind"] == "authorized_key_add" else "remove",
                         "source": p.get("source"), "target": r["system_id"]})
     failed = []
     for r in db.q("SELECT c.id, c.system_id, c.kind, c.payload, c.result, c.updated FROM commands c "
                   "WHERE kind IN ('authorized_key_add','authorized_key_remove') AND status='failed' "
-                  "AND updated > ? ORDER BY id DESC LIMIT 20", (time.time() - 600,)):
+                  "AND updated > ? AND system_id IN (SELECT id FROM systems WHERE session_id=?) "
+                  "ORDER BY id DESC LIMIT 20", (time.time() - 600, sid)):
         p = _loads(r["payload"], {})
         failed.append({"id": r["id"], "source": p.get("source"), "target": r["system_id"],
                        "op": "add" if r["kind"] == "authorized_key_add" else "remove", "result": r["result"]})
-    layout = db.get_setting("graph_layout", {}) or {}
+    layout = db.get_setting(f"graph_layout:{sid}", {}) or {}
     return {"nodes": nodes, "edges": edges, "pending": pending, "failed": failed, "layout": layout}
 
 
@@ -468,11 +543,11 @@ class ConnectionIn(BaseModel):
 
 
 @app.post("/api/connections")
-def add_connection(c: ConnectionIn):
+def add_connection(c: ConnectionIn, sid: str = Depends(current_session)):
     if c.source == c.target:
         raise HTTPException(400, "A system cannot connect to itself")
-    src = _system_or_404(c.source)
-    _system_or_404(c.target)
+    src = _system_or_404(c.source, sid)
+    _system_or_404(c.target, sid)
     keys = (_loads(src["ssh"], {}) or {}).get("public_keys") or []
     if not keys:
         raise HTTPException(400, f"{_name(src)} has no SSH public key in ~/.ssh/*.pub")
@@ -491,9 +566,9 @@ def add_connection(c: ConnectionIn):
 
 
 @app.delete("/api/connections")
-def delete_connection(source: str, target: str):
-    src = _system_or_404(source)
-    tgt = _system_or_404(target)
+def delete_connection(source: str, target: str, sid: str = Depends(current_session)):
+    src = _system_or_404(source, sid)
+    tgt = _system_or_404(target, sid)
     pubs = {k["blob"] for k in (_loads(src["ssh"], {}) or {}).get("public_keys") or [] if k.get("blob")}
     present = [k["blob"] for k in (_loads(tgt["ssh"], {}) or {}).get("authorized_keys") or []
                if k.get("blob") in pubs]
@@ -504,7 +579,7 @@ def delete_connection(source: str, target: str):
 
 
 @app.put("/api/graph/layout")
-async def save_layout(request: Request):
+async def save_layout(request: Request, sid: str = Depends(current_session)):
     body = await request.json()
     if not isinstance(body, dict):
         raise HTTPException(400, "expected an object")
@@ -512,7 +587,7 @@ async def save_layout(request: Request):
     for k, v in body.items():
         if isinstance(v, dict) and isinstance(v.get("x"), (int, float)) and isinstance(v.get("y"), (int, float)):
             clean[str(k)[:64]] = {"x": float(v["x"]), "y": float(v["y"])}
-    db.set_setting("graph_layout", clean)
+    db.set_setting(f"graph_layout:{sid}", clean)
     return {"ok": True}
 
 
@@ -526,8 +601,8 @@ class EnvOp(BaseModel):
 
 
 @app.post("/api/env")
-def env_op(op: EnvOp):
-    rows = db.q("SELECT id, hostname, display_name, env FROM systems")
+def env_op(op: EnvOp, sid: str = Depends(current_session)):
+    rows = db.q("SELECT id, hostname, display_name, env FROM systems WHERE session_id=?", (sid,))
     if op.systems != "all":
         wanted = set(op.systems)
         rows = [r for r in rows if r["id"] in wanted]

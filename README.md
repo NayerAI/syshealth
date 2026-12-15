@@ -25,6 +25,11 @@ editing across many systems at once.
   with add / edit / rename / delete. Tick several systems (or all) to set or
   delete a variable everywhere at once: it is updated where it exists and
   added where it doesn't.
+* **Sessions**: opening the site offers *Create a new session* (you get an API
+  key) or *Join a session* (paste a key you have). The browser remembers the
+  session; the session button top right shows the key and a ready-to-copy
+  install command, and lets you leave. Each session sees only its own
+  systems, so several people can share one server. Keys are stored hashed.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems
@@ -44,7 +49,7 @@ the user runs).
 ## Server
 
 ```bash
-cp app.env.example app.env     # set SYSHEALTH_API to a long random string
+cp app.env.example app.env     # can stay empty
 docker compose up -d --build
 ```
 
@@ -60,8 +65,8 @@ syshealth.wsbrg.com {
 }
 ```
 
-The server has no login of its own and relies on Caddy for the dashboard. The
-client endpoints (`/api/agent/*`) additionally require the `SYSHEALTH_API` key.
+Caddy's basic auth guards the whole site. Behind it, every API call needs a
+session's API key (`X-SysHealth-Key`); clients send it from `SYSHEALTH_API`.
 
 Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 `SYSHEALTH_DOWN_AFTER` (seconds without heartbeat until Down, 60),
@@ -69,14 +74,15 @@ Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 
 ## Client
 
-On each agent (no sudo needed):
+On each agent (no sudo needed), run the install command from the session
+menu, which already contains the session's key:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | SYSHEALTH_API=sh_… bash
 ```
 
 It asks for the server URL (default `https://syshealth.wsbrg.com`), the
-Caddy basic auth user and password, and the API key; writes them as exports
+Caddy basic auth user and password, and the API key if it wasn't passed; writes them as exports
 into `~/.bashrc` (and `~/.zshrc` if you use zsh); installs the client with
 uv; checks the connection; and sets it up to start at boot (systemd user
 service, or cron `@reboot` + watchdog when that isn't possible). The server

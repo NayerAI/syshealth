@@ -47,11 +47,25 @@ const ICON = {
 };
 const statusPill = (s) => `<span class="pill ${s}">${ICON[s] || ""}${s === "up" ? "Up" : s === "down" ? "Down" : esc(s)}</span>`;
 
+// ================================================================ session
+const KEY_STORE = "syshealth.session";
+const session = {
+  get key() { return localStorage.getItem(KEY_STORE) || ""; },
+  set key(v) { if (v) localStorage.setItem(KEY_STORE, v); else localStorage.removeItem(KEY_STORE); },
+  info: null,
+};
+const INSTALL_URL = "https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh";
+const DEFAULT_SERVER = "https://syshealth.wsbrg.com";
+function installCommand(key) {
+  const url = location.origin === DEFAULT_SERVER ? "" : `SYSHEALTH_URL=${location.origin} `;
+  return `curl -fsSL ${INSTALL_URL} | ${url}SYSHEALTH_API=${key} bash`;
+}
+
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method, headers: body ? { "Content-Type": "application/json" } : {},
-    body: body ? JSON.stringify(body) : undefined,
-  });
+  const headers = body ? { "Content-Type": "application/json" } : {};
+  if (session.key) headers["X-SysHealth-Key"] = session.key;
+  const res = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  if (res.status === 401 && path !== "/api/sessions") { signOut("That API key doesn't belong to any session on this server."); }
   let data = null;
   try { data = await res.json(); } catch { /* empty */ }
   if (!res.ok) {
@@ -281,7 +295,7 @@ async function renderDashboard() {
       <div class="meta"><span>${esc(s.ips[0] || s.hostname)}</span><span>${s.status === "up" ? `load ${fmtNum(s.load?.[0], 2)}` : `last seen ${ago(s.last_seen)}`}</span></div>
     </div>`;
   }).join("") : `<div class="glass card empty" style="grid-column: 1/-1">No systems have reported yet. Install the client on an agent:
-      <div class="mono" style="margin-top:10px">curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash</div></div>`;
+      <div class="keybox" style="margin-top:12px;text-align:left"><span class="mono">${esc(installCommand(session.key))}</span></div></div>`;
   $$("#sysCards .sys-card").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
 }
 async function renderDashAvail() {
@@ -904,7 +918,7 @@ function switchView(v) {
 
 let refreshing = false;
 async function refresh(full = false) {
-  if (refreshing) return;
+  if (refreshing || !session.key) return;
   refreshing = true;
   try {
     const [sys, cfg] = await Promise.all([api("GET", "/api/systems"), full || !state.cfgLoaded ? api("GET", "/api/config") : null]);
@@ -915,13 +929,102 @@ async function refresh(full = false) {
     if (state.view === "dashboard") { renderDashboard(); if (full || Date.now() - (state.lastAvail || 0) > 15000) { state.lastAvail = Date.now(); renderDashAvail(); } }
     if (state.view === "systems") renderSystems();
     if (state.view === "connections" && full) graph.draw();
-    $("#liveDot").classList.remove("stale"); $("#liveText").textContent = "Live";
+    $("#liveDot").classList.remove("stale"); $("#sessionBtn").title = "Live. Session, API key and install command";
   } catch (e) {
-    $("#liveDot").classList.add("stale"); $("#liveText").textContent = "Server unreachable";
+    $("#liveDot").classList.add("stale"); $("#sessionBtn").title = "Server unreachable";
   } finally { refreshing = false; }
 }
 
+// ======================================================= welcome screen
+function showWelcome(msg) {
+  document.body.classList.add("signed-out");
+  $("#welcome").hidden = false;
+  $("#welcomeChoose").hidden = false;
+  $("#welcomeCreated").hidden = true;
+  if (msg) toast(msg, "error");
+}
+function resetState() {
+  Object.assign(state, { systems: [], graph: null, open: new Set(), selected: new Set(), details: new Map() });
+  Object.assign(graph, { nodes: [], edges: [], pending: [], pos: {}, _sig: null, _loadedOnce: false });
+  $("#sysList").innerHTML = "";
+}
+async function enter() {
+  try {
+    session.info = await api("GET", "/api/session");
+  } catch (e) { return; }
+  document.body.classList.remove("signed-out");
+  $("#welcome").hidden = true;
+  $("#sessionName").textContent = session.info.name;
+  const v = location.hash.slice(1);
+  switchView(["dashboard", "connections", "systems"].includes(v) ? v : "dashboard");
+}
+function signOut(msg) {
+  session.key = ""; session.info = null;
+  resetState();
+  showWelcome(msg);
+}
+function bindWelcome() {
+  $("#createForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("POST", "/api/sessions", { name: $("#newName").value });
+      resetState();
+      session.key = r.key;
+      $("#createdKey").textContent = r.key;
+      $("#createdCmd").textContent = installCommand(r.key);
+      $("#welcomeChoose").hidden = true;
+      $("#welcomeCreated").hidden = false;
+    } catch (err) { toast(err.message, "error"); }
+  });
+  $("#joinForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const key = $("#joinKey").value.trim();
+    if (!key) return;
+    resetState();
+    session.key = key;
+    $("#joinKey").value = "";
+    await enter();
+  });
+  $("#enterBtn").addEventListener("click", enter);
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-copy]");
+    if (!b) return;
+    const text = document.getElementById(b.dataset.copy).textContent;
+    navigator.clipboard?.writeText(text).then(() => toast("Copied."), () => toast("Copy failed; select the text instead.", "error"));
+  });
+}
+function sessionDialog() {
+  const key = session.key;
+  dlg.open(`<h2>Session</h2>
+    <div class="body">
+      <label class="field">Name<div class="row"><input type="text" id="sessName" value="${esc(session.info?.name || "")}" maxlength="80" style="flex:1"><button class="btn small" id="sessRename">Rename</button></div></label>
+      <div class="field">API key
+        <div class="keybox"><span class="mono secret" id="sessKey" data-key="${esc(key)}">${"•".repeat(16)}</span><button class="btn small" id="sessReveal">Show</button><button class="btn small" data-copy="sessKeyRaw">Copy</button></div>
+        <span id="sessKeyRaw" hidden>${esc(key)}</span>
+      </div>
+      <div class="field">Install on an agent
+        <div class="keybox"><span class="mono" id="sessCmd">${esc(installCommand(key))}</span><button class="btn small" data-copy="sessCmd">Copy</button></div>
+      </div>
+      <div class="faint">This browser remembers the session. Leaving only forgets it here; the systems keep reporting and you can join again with the key.</div>
+    </div>
+    <div class="foot"><button class="btn danger" id="sessLeave">Leave session</button><div class="spacer"></div><button class="btn" data-close>Close</button></div>`,
+  (root) => {
+    $("#sessReveal", root).addEventListener("click", () => { const k = $("#sessKey", root); k.textContent = k.dataset.key; k.classList.remove("secret"); });
+    $("#sessRename", root).addEventListener("click", async () => {
+      try {
+        await api("PATCH", "/api/session", { name: $("#sessName", root).value });
+        session.info.name = $("#sessName", root).value.trim();
+        $("#sessionName").textContent = session.info.name;
+        toast("Renamed.");
+      } catch (e) { toast(e.message, "error"); }
+    });
+    $("#sessLeave", root).addEventListener("click", () => { dlg.close(); signOut(); });
+  });
+}
+
 function init() {
+  bindWelcome();
+  $("#sessionBtn").addEventListener("click", sessionDialog);
   setupSegmented($("#tabs"), (b) => switchView(b.dataset.view));
   graph.init();
   $("#sysFilter").addEventListener("input", renderSystems);
@@ -932,8 +1035,7 @@ function init() {
   $("#bulkSet").addEventListener("click", () => envDialog([...state.selected], null, "set"));
   $("#bulkDel").addEventListener("click", () => envDialog([...state.selected], null, "delete"));
   addEventListener("resize", () => { $$(".segmented").forEach(placeLens); });
-  const v = location.hash.slice(1);
-  switchView(["dashboard", "connections", "systems"].includes(v) ? v : "dashboard");
   setInterval(() => refresh(false), 5000);
+  if (session.key) enter(); else showWelcome();
 }
 init();

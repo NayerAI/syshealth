@@ -22,10 +22,44 @@
       <button role="tab" data-view="connections" aria-selected="false">Connections</button>
       <button role="tab" data-view="systems" aria-selected="false">Systems</button>
     </nav>
-    <div class="top-right"><span class="live-dot" id="liveDot"></span><span id="liveText">Live</span></div>
+    <div class="top-right">
+      <button class="btn small session-btn" id="sessionBtn" title="Session, API key and install command"><span class="live-dot" id="liveDot"></span><span id="sessionName">Session</span></button>
+    </div>
   </header>
 
-  <main>
+  <section id="welcome" hidden>
+    <div class="welcome-wrap">
+      <div class="welcome-head">
+        <span class="brand-mark big-mark"><svg viewBox="0 0 32 32" width="30" height="30"><path d="M3 17h7l3-8 5 15 3-7h8" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <h1>SysHealth</h1>
+        <p class="muted">Each session is its own set of systems with its own API key. Clients use the key to report into the session.</p>
+      </div>
+      <div class="welcome-cards" id="welcomeChoose">
+        <form class="glass card welcome-card" id="createForm">
+          <h2>Create a new session</h2>
+          <p class="muted">You get a fresh API key to install on your agents.</p>
+          <label class="field">Name<input type="text" id="newName" placeholder="My systems" maxlength="80"></label>
+          <button class="btn primary" type="submit">Create session</button>
+        </form>
+        <form class="glass card welcome-card" id="joinForm">
+          <h2>Join a session</h2>
+          <p class="muted">Use an API key you already have.</p>
+          <label class="field">API key<input type="text" id="joinKey" class="mono" placeholder="sh_…" autocomplete="off" spellcheck="false"></label>
+          <button class="btn primary" type="submit">Join</button>
+        </form>
+      </div>
+      <div class="glass card welcome-card" id="welcomeCreated" hidden>
+        <h2>Session created</h2>
+        <p class="muted">This is the session's API key. Save it somewhere safe: anyone with it can see and change these systems, and the server can't show it again. This browser remembers it.</p>
+        <div class="keybox"><span class="mono" id="createdKey"></span><button class="btn small" type="button" data-copy="createdKey">Copy</button></div>
+        <h3 style="margin-top:16px">Install on an agent</h3>
+        <div class="keybox"><span class="mono" id="createdCmd"></span><button class="btn small" type="button" data-copy="createdCmd">Copy</button></div>
+        <div class="foot" style="margin-top:18px"><button class="btn primary" id="enterBtn" type="button">Open dashboard</button></div>
+      </div>
+    </div>
+  </section>
+
+  <main id="app">
     <!-- ======================================================= Dashboard -->
     <section class="view active" id="view-dashboard">
       <div class="tiles" id="tiles"></div>

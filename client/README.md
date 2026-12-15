@@ -21,7 +21,7 @@ cycle, so changing them there takes effect without a restart:
 
 ```bash
 export SYSHEALTH_URL="https://syshealth.wsbrg.com"   # optional, this is the default
-export SYSHEALTH_API="the key from the server's app.env"
+export SYSHEALTH_API="the session's API key from the dashboard"
 export SYSHEALTH_USER="caddy basic auth user"
 export SYSHEALTH_PASSWORD="caddy basic auth password"
 ```

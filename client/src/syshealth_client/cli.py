@@ -250,7 +250,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")[:200]
         if e.code == 401 and "API key" in body:
-            print("The server rejected the API key (SYSHEALTH_API).", file=sys.stderr)
+            print("The server doesn't know this API key (SYSHEALTH_API). Copy it from the dashboard's session menu.", file=sys.stderr)
         elif e.code == 401:
             print("Basic auth failed: check SYSHEALTH_USER / SYSHEALTH_PASSWORD.", file=sys.stderr)
         else:

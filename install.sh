@@ -62,7 +62,7 @@ ask_all() {
   SYSHEALTH_URL="${SYSHEALTH_URL%/}"
   ask SYSHEALTH_USER "Basic auth user" "$(current SYSHEALTH_USER || true)"
   ask SYSHEALTH_PASSWORD "Basic auth password" "$(current SYSHEALTH_PASSWORD || true)" secret
-  ask SYSHEALTH_API "API key (SYSHEALTH_API from the server's app.env)" "$(current SYSHEALTH_API || true)" secret
+  ask SYSHEALTH_API "API key (from the dashboard: create or open a session)" "$(current SYSHEALTH_API || true)" secret
 }
 ask_all
 export SYSHEALTH_URL SYSHEALTH_USER SYSHEALTH_PASSWORD SYSHEALTH_API
