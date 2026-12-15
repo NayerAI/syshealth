@@ -20,7 +20,7 @@ The client reads its settings from the managed user's `~/.bashrc` on every
 cycle, so changing them there takes effect without a restart:
 
 ```bash
-export SYSHEALTH_URL="https://syshealth.example.com"   # where the server is
+export SYSHEALTH_URL="https://syshealth.wsbrg.com"   # optional, this is the default
 export SYSHEALTH_API="the key from the server's app.env"
 export SYSHEALTH_USER="caddy basic auth user"
 export SYSHEALTH_PASSWORD="caddy basic auth password"
@@ -29,7 +29,17 @@ export SYSHEALTH_PASSWORD="caddy basic auth password"
 ## Install (no sudo needed)
 
 ```bash
-uv tool install syshealth-client        # or: pipx install syshealth-client
+curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash
+```
+
+The script asks for the URL, basic auth user/password and API key, writes
+them into your shell rc files, installs this package with uv and runs
+`syshealth-client install`. Done by hand, that is:
+
+```bash
+uv tool install syshealth-client
+SYSHEALTH_USER=… SYSHEALTH_PASSWORD=… SYSHEALTH_API=… syshealth-client configure --rc ~/.zshrc
+syshealth-client check
 syshealth-client install
 ```
 

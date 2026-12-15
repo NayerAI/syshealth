@@ -8,6 +8,7 @@ WORKDIR /app
 COPY server/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 COPY server/syshealth_server ./syshealth_server
+COPY install.sh ./install.sh
 
 VOLUME ["/data"]
 EXPOSE 8000

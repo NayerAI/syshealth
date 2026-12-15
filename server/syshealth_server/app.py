@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -560,6 +560,20 @@ def env_op(op: EnvOp):
             queue(r["id"], "env_rename", {"name": op.name, "new_name": op.new_name, "value": value})
             results.append({"id": r["id"], "name": _name(r), "result": "rename"})
     return {"ok": True, "results": results}
+
+
+_HERE = Path(__file__).resolve().parent
+
+
+@app.get("/install.sh")
+def install_script(request: Request):
+    """The client installer, with this server's URL filled in as the default."""
+    for cand in (_HERE.parent / "install.sh", _HERE.parent.parent / "install.sh"):
+        if cand.is_file():
+            base = str(request.base_url).rstrip("/")
+            text = cand.read_text().replace("__SYSHEALTH_DEFAULT_URL__", base)
+            return PlainTextResponse(text, media_type="text/x-shellscript")
+    raise HTTPException(404, "install.sh not found")
 
 
 @app.get("/api/health")

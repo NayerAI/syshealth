@@ -210,6 +210,59 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+CONFIG_KEYS = ("SYSHEALTH_URL", "SYSHEALTH_USER", "SYSHEALTH_PASSWORD", "SYSHEALTH_API")
+
+
+def cmd_configure(args: argparse.Namespace) -> int:
+    """Write the SYSHEALTH_* settings into shell rc files.
+
+    Values come from the environment (so secrets never show up in ``ps``).
+    """
+    target = Target.resolve(args.user)
+    values = {k: os.environ[k] for k in CONFIG_KEYS if os.environ.get(k)}
+    if not values:
+        print("Nothing to write: set SYSHEALTH_URL / _USER / _PASSWORD / _API in the environment.", file=sys.stderr)
+        return 1
+    rcs = [Path(p).expanduser() for p in (args.rc or [])] or [target.bashrc]
+    if target.bashrc not in rcs:
+        rcs.insert(0, target.bashrc)  # the client always reads ~/.bashrc
+    for rc in rcs:
+        content = rc.read_text() if rc.exists() else ""
+        for k, v in values.items():
+            content, _ = bashrc.set_var(content, k, v)
+        write_atomic(rc, content, target, 0o644)
+        print(f"Updated {rc}: {', '.join(values)}")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Send one heartbeat and explain what went wrong, if anything."""
+    import urllib.error
+
+    agent = Agent(Target.resolve(args.user), server=args.url)
+    cfg = agent.config.values()
+    missing = [k for k in ("SYSHEALTH_URL", "SYSHEALTH_API") if k not in cfg]
+    if missing:
+        print(f"Missing in ~/.bashrc: {', '.join(missing)}", file=sys.stderr)
+        return 1
+    try:
+        agent.heartbeat()
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")[:200]
+        if e.code == 401 and "API key" in body:
+            print("The server rejected the API key (SYSHEALTH_API).", file=sys.stderr)
+        elif e.code == 401:
+            print("Basic auth failed: check SYSHEALTH_USER / SYSHEALTH_PASSWORD.", file=sys.stderr)
+        else:
+            print(f"Server answered HTTP {e.code}: {body}", file=sys.stderr)
+        return 1
+    except Exception as e:
+        print(f"Could not reach {cfg['SYSHEALTH_URL']}: {e}", file=sys.stderr)
+        return 1
+    print(f"Connected to {cfg['SYSHEALTH_URL']}: heartbeat accepted.")
+    return 0
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     agent = Agent(Target.resolve(args.user), server=args.url)
     import time
@@ -244,6 +297,15 @@ def main(argv: list[str] | None = None) -> int:
                    help="auto: system service as root; otherwise a user service, with a cron "
                         "fallback when lingering is off (default)")
     p.set_defaults(func=cmd_install)
+
+    p = sub.add_parser("configure", help="write SYSHEALTH_* from the environment into rc files")
+    p.add_argument("--user")
+    p.add_argument("--rc", action="append", help="rc file to update (repeatable); ~/.bashrc is always included")
+    p.set_defaults(func=cmd_configure)
+
+    p = sub.add_parser("check", help="send one heartbeat to test the settings")
+    common(p)
+    p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("uninstall", help="stop and remove the service")
     p.set_defaults(func=cmd_uninstall)

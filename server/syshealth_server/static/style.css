@@ -1,3 +1,4 @@
+/* Light theme only (dark mode intentionally off for now). */
 /* SysHealth — "liquid glass" look: translucent layers, blur + saturation,
    specular rims, and a vivid but soft backdrop so the glass has something to refract. */
 
@@ -43,40 +44,6 @@
   --blur: blur(28px) saturate(185%);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --bg-1: #0b1020;
-    --bg-2: #160d22;
-    --blob-1: #3159d6;
-    --blob-2: #a8337f;
-    --blob-3: #138277;
-    --blob-4: #8f5a16;
-
-    --glass: rgba(36, 40, 58, 0.42);
-    --glass-strong: rgba(40, 44, 64, 0.72);
-    --glass-hover: rgba(56, 62, 88, 0.55);
-    --glass-border: rgba(255, 255, 255, 0.13);
-    --glass-edge: rgba(255, 255, 255, 0.28);
-    --glass-shadow: 0 10px 40px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.3);
-    --inset: rgba(255, 255, 255, 0.06);
-
-    --text-primary: #f1f2f7;
-    --text-secondary: #a8adc0;
-    --text-tertiary: #7c8197;
-    --hairline: rgba(255, 255, 255, 0.1);
-    --grid: rgba(255, 255, 255, 0.07);
-
-    --accent: #4b9bf5;
-    --series-1: #338ced;
-    --series-2: #e76624;
-    --series-3: #00a888;
-    --good-text: #3fd25a;
-    --warning-text: #fbb315;
-    --critical-text: #ff7a7b;
-  }
 }
 
 * { box-sizing: border-box; }
@@ -289,13 +256,18 @@ label.field input, label.field textarea { width: 100%; }
 .graph-toolbar > * { pointer-events: auto; }
 .graph-hint { font-size: 12.5px; color: var(--text-secondary); padding: 7px 12px; border-radius: 999px; background: var(--glass-strong); border: 1px solid var(--glass-border); }
 #graph { width: 100%; height: 100%; display: block; touch-action: none; user-select: none; }
-#graph .edge { fill: none; stroke: var(--text-secondary); stroke-width: 2; opacity: .75; }
-#graph .edge-hit { fill: none; stroke: transparent; stroke-width: 16; cursor: pointer; }
-#graph .edge-g:hover .edge { stroke: var(--accent); opacity: 1; stroke-width: 2.6; }
-#graph .edge.pending { stroke: var(--accent); stroke-dasharray: 6 5; animation: dash 1s linear infinite; }
-#graph .edge.removing { stroke: var(--critical); stroke-dasharray: 3 5; opacity: .6; }
-@keyframes dash { to { stroke-dashoffset: -22; } }
-#graph .drag-line { stroke: var(--accent); stroke-width: 2.5; stroke-dasharray: 7 5; fill: none; }
+#graph .edge-track { fill: none; stroke: rgba(255, 255, 255, 0.75); stroke-width: 7; stroke-linecap: round; }
+#graph .edge { fill: none; stroke-width: 2.2; stroke-linecap: round; transition: stroke-width .15s; }
+#graph .edge-hit { fill: none; stroke: transparent; stroke-width: 18; cursor: pointer; }
+#graph .edge-g:hover .edge { stroke-width: 3.2; }
+#graph .edge-g:hover .edge-track { stroke: rgba(255, 255, 255, 0.95); stroke-width: 9; }
+#graph .edge.pending { stroke: var(--accent); stroke-dasharray: 2 7; animation: dash 0.9s linear infinite; }
+#graph .edge.removing { stroke: var(--critical); stroke-dasharray: 2 7; opacity: .7; }
+#graph .flow { fill: var(--accent); filter: drop-shadow(0 0 3px rgba(37, 125, 224, .6)); pointer-events: none; }
+#graph .chev { fill: none; stroke: var(--accent); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+#graph .chev.red { stroke: var(--critical); }
+@keyframes dash { to { stroke-dashoffset: -18; } }
+#graph .drag-line { stroke: var(--accent); stroke-width: 2.4; stroke-dasharray: 2 7; stroke-linecap: round; fill: none; }
 #graph .node { cursor: grab; }
 #graph .node .bubble { fill: var(--glass-strong); stroke: var(--glass-border); stroke-width: 1.2; filter: url(#nodeShadow); }
 #graph .node .rim { fill: none; stroke: var(--glass-edge); stroke-width: 1; opacity: .7; }
@@ -304,8 +276,6 @@ label.field input, label.field textarea { width: 100%; }
 #graph .node text.n { fill: var(--text-primary); font-size: 13px; font-weight: 650; text-anchor: middle; }
 #graph .node text.s { fill: var(--text-tertiary); font-size: 11px; text-anchor: middle; }
 #graph .node.down text.n { fill: var(--text-secondary); }
-#graph .arrow { fill: var(--text-secondary); }
-#graph .arrow-accent { fill: var(--accent); }
 .graph-legend { position: absolute; bottom: 14px; left: 14px; z-index: 2; font-size: 12px; }
 .graph-legend.glass { padding: 9px 14px; border-radius: 16px; }
 

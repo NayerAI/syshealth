@@ -52,7 +52,7 @@ Everything persistent is in `./data` (`data/syshealth.db`, SQLite). The
 container listens on port 8000 on the `caddy_net` network. Example Caddyfile:
 
 ```
-syshealth.example.com {
+syshealth.wsbrg.com {
     basic_auth {
         felix <bcrypt hash from `caddy hash-password`>
     }
@@ -69,18 +69,19 @@ Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 
 ## Client
 
-See [client/README.md](client/README.md). In short, on each agent:
+On each agent (no sudo needed):
 
 ```bash
-# in ~/.bashrc
-export SYSHEALTH_URL="https://syshealth.example.com"
-export SYSHEALTH_API="same value as in app.env"
-export SYSHEALTH_USER="…"        # Caddy basic auth
-export SYSHEALTH_PASSWORD="…"
-
-uv tool install syshealth-client
-syshealth-client install     # no sudo: user service, or cron @reboot + watchdog
+curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash
 ```
+
+It asks for the server URL (default `https://syshealth.wsbrg.com`), the
+Caddy basic auth user and password, and the API key; writes them as exports
+into `~/.bashrc` (and `~/.zshrc` if you use zsh); installs the client with
+uv; checks the connection; and sets it up to start at boot (systemd user
+service, or cron `@reboot` + watchdog when that isn't possible). The server
+also serves the same script at `/install.sh`. Details in
+[client/README.md](client/README.md).
 
 Publish a new version with `cd client && uv build && uv publish`.
 

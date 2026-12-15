@@ -281,7 +281,7 @@ async function renderDashboard() {
       <div class="meta"><span>${esc(s.ips[0] || s.hostname)}</span><span>${s.status === "up" ? `load ${fmtNum(s.load?.[0], 2)}` : `last seen ${ago(s.last_seen)}`}</span></div>
     </div>`;
   }).join("") : `<div class="glass card empty" style="grid-column: 1/-1">No systems have reported yet. Install the client on an agent:
-      <div class="mono" style="margin-top:10px">uv tool install syshealth-client &amp;&amp; syshealth-client install</div></div>`;
+      <div class="mono" style="margin-top:10px">curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash</div></div>`;
   $$("#sysCards .sys-card").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
 }
 async function renderDashAvail() {
@@ -351,7 +351,8 @@ const graph = {
     this.nodes = g.nodes; this.edges = g.edges; this.pending = g.pending;
     for (const [k, v] of Object.entries(g.layout || {})) if (!this.pos[k] || !this._dirty) this.pos[k] = v;
     this.autoLayout(false);
-    this.draw();
+    const sig = JSON.stringify([g.nodes, g.edges, g.pending]);
+    if (sig !== this._sig) { this._sig = sig; this.draw(); }
     for (const f of g.failed || []) {
       if (this._seenFail?.has(f.id)) continue;
       (this._seenFail ||= new Set()).add(f.id);
@@ -491,13 +492,22 @@ const graph = {
         .map((p) => ({ source: p.source, target: p.target, cls: "pending", keys: [] })),
     ];
     const pairs = new Set(all.map((e) => `${e.source}|${e.target}`));
-    const edgeSvg = all.map((e) => {
+    const edgeSvg = all.map((e, i) => {
       const a = this.pos[e.source], b = this.pos[e.target];
       if (!a || !b) return "";
       const both = pairs.has(`${e.target}|${e.source}`);
+      const { d, p0, p2 } = this.edgePath(a, b, both ? 24 : 0);
+      const plain = !e.cls;
+      const marker = e.cls === "removing" ? "chevR" : "chev";
       return `<g class="edge-g" data-s="${e.source}" data-t="${e.target}">
-        <path class="edge-hit" d="${this.edgePath(a, b, both ? 26 : 0)}"/>
-        <path class="edge ${e.cls}" d="${this.edgePath(a, b, both ? 26 : 0)}" marker-end="url(#${e.cls === "pending" ? "arrowA" : "arrow"})"/></g>`;
+        ${plain ? `<linearGradient id="eg${i}" gradientUnits="userSpaceOnUse" x1="${p0.x}" y1="${p0.y}" x2="${p2.x}" y2="${p2.y}">
+          <stop offset="0" stop-color="var(--accent)" stop-opacity=".18"/><stop offset="1" stop-color="var(--accent)" stop-opacity=".95"/></linearGradient>` : ""}
+        <path class="edge-hit" d="${d}"/>
+        <path class="edge-track" d="${d}"/>
+        <path class="edge ${e.cls}" d="${d}" ${plain ? `stroke="url(#eg${i})"` : ""} marker-end="url(#${marker})"/>
+        ${plain && !reduceMotion ? `<circle class="flow" r="2.6"><animateMotion dur="2.6s" begin="${(i * 0.37) % 2.6}s" repeatCount="indefinite" path="${d}"/>
+          <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.15;.8;1" dur="2.6s" begin="${(i * 0.37) % 2.6}s" repeatCount="indefinite"/></circle>` : ""}
+      </g>`;
     }).join("");
     let dragSvg = "";
     const d = this.drag;
@@ -507,7 +517,7 @@ const graph = {
       const t = this.nodeAt(d.cur);
       targetId = t && t.id !== d.node.id ? t.id : null;
       const end = targetId ? this.clip(a, this.pos[targetId]) : d.cur;
-      dragSvg = `<path class="drag-line" d="M${a.x},${a.y}L${end.x},${end.y}" marker-end="url(#arrowA)"/>`;
+      dragSvg = `<path class="drag-line" d="M${a.x},${a.y}L${end.x},${end.y}" marker-end="url(#chev)"/>`;
     }
     const nodeSvg = this.nodes.map((n) => {
       const p = this.pos[n.id]; if (!p) return "";
@@ -522,8 +532,8 @@ const graph = {
       </g>`;
     }).join("");
     this.svg.innerHTML = `<defs>
-        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow" d="M0,0L10,5L0,10z"/></marker>
-        <marker id="arrowA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow-accent" d="M0,0L10,5L0,10z"/></marker>
+        <marker id="chev" viewBox="0 0 14 14" refX="10" refY="7" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto"><path class="chev" d="M4.5 3 L10 7 L4.5 11"/></marker>
+        <marker id="chevR" viewBox="0 0 14 14" refX="10" refY="7" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse" orient="auto"><path class="chev red" d="M4.5 3 L10 7 L4.5 11"/></marker>
         <filter id="nodeShadow" x="-30%" y="-40%" width="160%" height="200%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-opacity=".16"/></filter>
       </defs>
       ${this.nodes.length ? "" : `<text x="0" y="0" text-anchor="middle" fill="var(--text-tertiary)">No systems yet</text>`}
@@ -555,9 +565,10 @@ const graph = {
     const p0 = at(t0), p2 = at(t1);
     const w0 = (1 - t0) * (1 - t1), w1 = (1 - t0) * t1 + t0 * (1 - t1), w2 = t0 * t1;
     const ctrl = { x: w0 * a.x + w1 * c.x + w2 * b.x, y: w0 * a.y + w1 * c.y + w2 * b.y };
-    return `M${p0.x.toFixed(1)},${p0.y.toFixed(1)}Q${ctrl.x.toFixed(1)},${ctrl.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+    return { p0, p2, d: `M${p0.x.toFixed(1)},${p0.y.toFixed(1)}Q${ctrl.x.toFixed(1)},${ctrl.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}` };
   },
 };
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
 
 async function connectSystems(sourceId, targetId, fingerprint) {
@@ -903,7 +914,7 @@ async function refresh(full = false) {
     if (dlg.isOpen && !full) return;
     if (state.view === "dashboard") { renderDashboard(); if (full || Date.now() - (state.lastAvail || 0) > 15000) { state.lastAvail = Date.now(); renderDashAvail(); } }
     if (state.view === "systems") renderSystems();
-    if (state.view === "connections") graph.draw();
+    if (state.view === "connections" && full) graph.draw();
     $("#liveDot").classList.remove("stale"); $("#liveText").textContent = "Live";
   } catch (e) {
     $("#liveDot").classList.add("stale"); $("#liveText").textContent = "Server unreachable";
