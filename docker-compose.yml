@@ -3,8 +3,6 @@ services:
     build: .
     env_file: app.env
     restart: unless-stopped
-    expose:
-      - "8000"   # Caddy: reverse_proxy syshealth:8000
     volumes:
       - ./data:/data/
     networks:
