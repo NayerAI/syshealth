@@ -229,6 +229,7 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
     arc = ((m.get("zfs") or {}).get("arc")) or {}
     cpu = m.get("cpu") or {}
     mem = m.get("memory") or {}
+    _discount_arc(mem, arc)
     with db.tx() as c:
         exists = c.execute("SELECT session_id FROM systems WHERE id=?", (hb.id,)).fetchone()
         if exists and exists["session_id"] != sid:
@@ -262,6 +263,16 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
         else:
             c.execute("INSERT INTO uptime(system_id, start, end) VALUES (?,?,?)", (hb.id, now, now))
     return {"ok": True, "interval": INTERVAL}
+
+
+def _discount_arc(mem: dict, arc: dict) -> None:
+    """For clients before 0.1.1: don't count the ZFS ARC as used memory (htop doesn't)."""
+    if mem.get("arc_adjusted") or not arc.get("size") or not mem.get("total"):
+        return
+    reclaimable = max(0, arc["size"] - (arc.get("min") or 0))
+    avail = min(mem["total"], (mem.get("available") or 0) + reclaimable)
+    mem.update(available=avail, used=mem["total"] - avail, percent=round((mem["total"] - avail) / mem["total"] * 100, 1),
+               arc=arc["size"], arc_adjusted=True)
 
 
 def _take_commands(system_id: str) -> list[dict]:

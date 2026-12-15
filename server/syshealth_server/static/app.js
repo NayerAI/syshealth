@@ -26,12 +26,22 @@ function fmtDur(sec) {
   return `${Math.floor(h / 24)} d ${h % 24} h`;
 }
 const ago = (ts) => (ts ? `${fmtDur(Date.now() / 1000 - ts)} ago` : "never");
+// minute resolution, so a periodic refresh doesn't change the text every few seconds
+const agoCoarse = (ts) => (!ts ? "never" : Date.now() / 1000 - ts < 60 ? "just now"
+  : `${fmtDur(Math.floor((Date.now() / 1000 - ts) / 60) * 60)} ago`);
 function fmtTime(ts, withDate) {
   const d = new Date(ts * 1000);
   const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return withDate ? `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${t}` : t;
 }
 const level = (v, warn, crit) => (v == null ? "" : v >= crit ? "crit" : v >= warn ? "warn" : "");
+/** Replace an element's HTML only when it actually changed (avoids needless relayout/repaint). */
+function setHTML(el, html) {
+  if (el.__html === html) return false;
+  el.__html = html;
+  el.innerHTML = html;
+  return true;
+}
 const isSecret = (name) => /(PASS|SECRET|TOKEN|KEY|API|CREDENTIAL|PRIVATE)/i.test(name);
 
 const ICON = {
@@ -269,21 +279,21 @@ async function renderDashboard() {
   const down = sys.filter((s) => s.status === "down");
   const alerts = up.flatMap((s) => s.alerts.map((a) => ({ ...a, sys: s })));
   const avgCpu = up.length ? up.reduce((a, s) => a + (s.cpu || 0), 0) / up.length : null;
-  $("#tiles").innerHTML = `
+  setHTML($("#tiles"), `
     <div class="glass tile"><div class="label">Systems up</div><div class="value">${up.length}<span class="faint" style="font-size:20px"> / ${sys.length}</span></div><div class="sub">reporting heartbeats</div></div>
     <div class="glass tile"><div class="label">Down</div><div class="value" style="color:${down.length ? "var(--critical-text)" : "inherit"}">${down.length}</div><div class="sub">${down.length ? esc(down.map((s) => s.name).join(", ")) : "all systems reporting"}</div></div>
     <div class="glass tile"><div class="label">Alerts</div><div class="value">${alerts.length}</div><div class="sub">${alerts.filter((a) => a.level === "critical").length} critical</div></div>
-    <div class="glass tile"><div class="label">Average CPU</div><div class="value">${fmtPct(avgCpu)}</div><div class="sub">across systems that are up</div></div>`;
+    <div class="glass tile"><div class="label">Average CPU</div><div class="value">${fmtPct(avgCpu)}</div><div class="sub">across systems that are up</div></div>`);
   $("#alertCount").textContent = alerts.length ? `${alerts.length}` : "";
   alerts.sort((a, b) => (a.level === b.level ? 0 : a.level === "critical" ? -1 : 1));
-  $("#alerts").innerHTML = alerts.length
+  const alertsChanged = setHTML($("#alerts"), alerts.length
     ? alerts.map((a) => `<div class="alert ${a.level}" data-id="${a.sys.id}">${ICON[a.level]}
         <div><div class="sys">${esc(a.sys.name)} <span class="pill ${a.level}" style="margin-left:4px">${a.level === "critical" ? "Critical" : "Warning"}</span></div>
         <div class="muted">${esc(a.text)}</div></div></div>`).join("")
-    : `<div class="empty">No alerts. Open files, disk I/O, ARC hit rate, memory and disk space look fine.</div>`;
-  $$("#alerts .alert").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
+    : `<div class="empty">No alerts. Open files, disk I/O, ARC hit rate, memory and disk space look fine.</div>`);
+  if (alertsChanged) $$("#alerts .alert").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
 
-  $("#sysCards").innerHTML = sys.length ? sys.map((s) => {
+  const cardsChanged = setHTML($("#sysCards"), sys.length ? sys.map((s) => {
     const chips = [];
     if (s.fd_max_pct != null) chips.push([`Open files ${fmtPct(s.fd_max_pct)} of limit`, level(s.fd_max_pct, 80, 95)]);
     if (s.io_util != null) chips.push([`Disk busy ${fmtPct(s.io_util)}`, level(s.io_util, 70, 90)]);
@@ -292,11 +302,11 @@ async function renderDashboard() {
       <div class="head"><span class="name" title="${esc(s.hostname)}">${esc(s.name)}</span><div class="spacer"></div>${statusPill(s.status)}</div>
       <div class="meters">${meter("CPU", s.cpu)}${meter("Mem", s.mem)}${meter("Disk", s.disk, 85, 95)}</div>
       <div class="chips">${chips.map(([t, l]) => `<span class="chip ${l === "crit" ? "critical" : l === "warn" ? "warning" : ""}">${t}</span>`).join("")}</div>
-      <div class="meta"><span>${esc(s.ips[0] || s.hostname)}</span><span>${s.status === "up" ? `load ${fmtNum(s.load?.[0], 2)}` : `last seen ${ago(s.last_seen)}`}</span></div>
+      <div class="meta"><span>${esc(s.ips[0] || s.hostname)}</span><span>${s.status === "up" ? `load ${fmtNum(s.load?.[0], 2)}` : `last seen ${agoCoarse(s.last_seen)}`}</span></div>
     </div>`;
   }).join("") : `<div class="glass card empty" style="grid-column: 1/-1">No systems have reported yet. Install the client on an agent:
-      <div class="keybox" style="margin-top:12px;text-align:left"><span class="mono">${esc(installCommand(session.key))}</span></div></div>`;
-  $$("#sysCards .sys-card").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
+      <div class="keybox" style="margin-top:12px;text-align:left"><span class="mono">${esc(installCommand(session.key))}</span></div></div>`);
+  if (cardsChanged) $$("#sysCards .sys-card").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
 }
 async function renderDashAvail() {
   rangeControl($('[data-range="dash"]'), state.dashHours, (h) => { state.dashHours = h; renderDashAvail(); });
@@ -477,7 +487,7 @@ const graph = {
     const ab = this.edges.find((e) => e.source === a && e.target === b);
     const ba = this.edges.find((e) => e.source === b && e.target === a);
     const dir = (e, s, t) => e ? `<div class="dir"><span class="arrow-t">${esc(this.name(s))} → ${esc(this.name(t))}</span>
-        <span class="mono faint" style="flex:1;overflow:hidden;text-overflow:ellipsis">${e.keys.map((k) => esc(k.fingerprint)).join(", ")}</span>
+        <span class="mono faint" style="flex:1 1 0">${e.keys.map((k) => esc(k.fingerprint)).join(", ")}</span>
         <button class="btn small danger" data-del="${s}|${t}">Remove</button></div>` : "";
     dlg.open(`<h2>SSH connection</h2><div class="muted">Removing a direction deletes the source's public key from the target's <span class="mono">authorized_keys</span>.</div>
       <div class="body">${dir(ab, a, b)}${dir(ba, b, a)}</div>
@@ -519,8 +529,6 @@ const graph = {
         <path class="edge-hit" d="${d}"/>
         <path class="edge-track" d="${d}"/>
         <path class="edge ${e.cls}" d="${d}" ${plain ? `stroke="url(#eg${i})"` : ""} marker-end="url(#${marker})"/>
-        ${plain && !reduceMotion ? `<circle class="flow" r="2.6"><animateMotion dur="2.6s" begin="${(i * 0.37) % 2.6}s" repeatCount="indefinite" path="${d}"/>
-          <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.15;.8;1" dur="2.6s" begin="${(i * 0.37) % 2.6}s" repeatCount="indefinite"/></circle>` : ""}
       </g>`;
     }).join("");
     let dragSvg = "";
@@ -582,7 +590,6 @@ const graph = {
     return { p0, p2, d: `M${p0.x.toFixed(1)},${p0.y.toFixed(1)}Q${ctrl.x.toFixed(1)},${ctrl.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}` };
   },
 };
-const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
 
 async function connectSystems(sourceId, targetId, fingerprint) {
@@ -615,14 +622,14 @@ async function connectSystems(sourceId, targetId, fingerprint) {
     if (e.status === 409 && e.data?.keys) { src.keys = e.data.keys; return connectSystems(sourceId, targetId); }
     toast(e.message, "error");
   }
-  refresh();
+  refreshNow(); setTimeout(refreshNow, 6000);
 }
 async function removeConnection(s, t) {
   try {
     await api("DELETE", `/api/connections?source=${encodeURIComponent(s)}&target=${encodeURIComponent(t)}`);
     toast(`Removing ${graph.name(s)} → ${graph.name(t)}.`);
   } catch (e) { toast(e.message, "error"); }
-  refresh();
+  refreshNow(); setTimeout(refreshNow, 6000);
 }
 
 // ================================================================ systems
@@ -650,19 +657,18 @@ function renderSystems() {
     if (root.children[i] !== row) root.insertBefore(row, root.children[i] || null);
     row.classList.toggle("open", state.open.has(s.id));
     const alerts = s.alerts.length;
-    row.querySelector(".sys-row-head").innerHTML = `
+    setHTML(row.querySelector(".sys-row-head"), `
       <input type="checkbox" class="sel" ${state.selected.has(s.id) ? "checked" : ""} aria-label="Select ${esc(s.name)}">
       ${ICON.chev}
       <div style="min-width:0"><div class="title">${esc(s.name)}</div><div class="sub">${esc(s.username || "")}@${esc(s.hostname)} · ${esc(s.ips.join(", "))}</div></div>
       <div>${statusPill(s.status)}</div>
       ${["cpu", "mem", "disk"].map((k) => `<div class="mini"><div class="t"><span>${k === "cpu" ? "CPU" : k === "mem" ? "Memory" : "Disk"}</span><b>${fmtPct(s[k])}</b></div>
         <div class="bar ${level(s[k], k === "disk" ? 85 : 80, k === "disk" ? 95 : 92)}"><span style="width:${Math.min(100, s[k] || 0)}%"></span></div></div>`).join("")}
-      <div class="seen" style="text-align:right">${alerts ? `<span class="pill ${s.alerts.some((a) => a.level === "critical") ? "critical" : "warning"}">${alerts} alert${alerts > 1 ? "s" : ""}</span>` : s.pending ? `<span class="pill pending">${ICON.pending}${s.pending} pending</span>` : `<span class="faint" style="font-size:12px">${s.status === "up" ? "seen " + ago(s.last_seen) : "down since " + ago(s.last_seen).replace(" ago", "")}</span>`}</div>`;
-    row.querySelector(".sel").addEventListener("change", (e) => {
-      if (e.target.checked) state.selected.add(s.id); else state.selected.delete(s.id);
-      updateSelection();
-    });
-    if (state.open.has(s.id) && !row.contains(document.activeElement)) renderDetail(s.id);
+      <div class="seen" style="text-align:right">${alerts ? `<span class="pill ${s.alerts.some((a) => a.level === "critical") ? "critical" : "warning"}">${alerts} alert${alerts > 1 ? "s" : ""}</span>` : s.pending ? `<span class="pill pending">${ICON.pending}${s.pending} pending</span>` : `<span class="faint" style="font-size:12px">${s.status === "up" ? "seen " + agoCoarse(s.last_seen) : "down since " + agoCoarse(s.last_seen).slice(0, -4)}</span>`}</div>`);
+    row.querySelector(".sel").checked = state.selected.has(s.id);
+    // open cards refresh every 15 s; opening one or changing its range redraws right away
+    if (state.open.has(s.id) && !row.contains(document.activeElement)
+        && Date.now() - (row.__detailAt || 0) > 15000) renderDetail(s.id);
   });
   updateSelection();
 }
@@ -680,6 +686,7 @@ async function renderDetail(id) {
   const row = document.getElementById(`sys-${id}`);
   if (!row) return;
   const el = row.querySelector(".sys-detail");
+  row.__detailAt = Date.now();
   let s, hist, avail, cmds;
   try {
     [s, hist, avail, cmds] = await Promise.all([
@@ -688,7 +695,12 @@ async function renderDetail(id) {
       api("GET", `/api/availability?hours=${state.sysHours}&system=${id}`),
       api("GET", `/api/commands?system=${id}&limit=12`),
     ]);
-  } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  } catch (e) {
+    // keep what is shown; only say something if there is nothing to keep
+    if (!el.children.length) el.innerHTML = `<div class="empty">${esc(e.message)}</div>`;
+    return;
+  }
+  if (!row.classList.contains("open")) return;  // collapsed while loading
   state.details.set(id, s);
   if (row.contains(document.activeElement) && document.activeElement.tagName !== "BUTTON") return;
   const st = s.state || {};
@@ -721,7 +733,7 @@ async function renderDetail(id) {
       <div class="panel span-3"><h3>CPU</h3><div class="big">${fmtPct(s.cpu)}</div>
         <dl class="kv"><dt>Load (1/5/15)</dt><dd>${(cpu.load || []).map((v) => fmtNum(v, 2)).join(" / ")}</dd><dt>I/O wait</dt><dd>${fmtPct(cpu.iowait, 1)}</dd><dt>Steal</dt><dd>${fmtPct(cpu.steal, 1)}</dd></dl></div>
       <div class="panel span-3"><h3>Memory</h3><div class="big">${fmtPct(mem.percent)}</div>
-        <dl class="kv"><dt>Used</dt><dd>${fmtBytes(mem.used)} of ${fmtBytes(mem.total)}</dd><dt>Available</dt><dd>${fmtBytes(mem.available)}</dd><dt>Swap</dt><dd>${fmtBytes(mem.swap_used)} (${fmtPct(mem.swap_percent)})</dd></dl></div>
+        <dl class="kv"><dt>Used</dt><dd>${fmtBytes(mem.used)} of ${fmtBytes(mem.total)}</dd><dt>Available</dt><dd>${fmtBytes(mem.available)}</dd>${mem.arc ? `<dt>ZFS ARC (counted as free)</dt><dd>${fmtBytes(mem.arc)}</dd>` : ""}<dt>Page cache</dt><dd>${fmtBytes(mem.cached)}</dd><dt>Swap</dt><dd>${fmtBytes(mem.swap_used)} (${fmtPct(mem.swap_percent)})</dd></dl></div>
       <div class="panel span-3"><h3>Open files</h3><div class="big">${fmtPct(s.fd_max_pct)}</div>
         <dl class="kv"><dt>Worst process</dt><dd>${esc(files.processes?.[0] ? `${files.processes[0].name} ${files.processes[0].fds}/${files.processes[0].soft}` : "–")}</dd>
         <dt>System handles</dt><dd>${files.system ? `${fmtNum(files.system.allocated)} / ${files.system.max > 1e15 ? "unlimited" : fmtNum(files.system.max)}` : "–"}</dd>
@@ -769,8 +781,8 @@ async function renderDetail(id) {
 
       <div class="panel span-6"><h3>SSH connections</h3>
         <div style="display:grid;gap:6px">
-        ${outE.map((e) => `<div class="dir"><span class="arrow-t">→ ${esc(nm(e.target))}</span><span class="faint mono" style="flex:1">${e.keys.map((k) => esc(k.fingerprint.slice(0, 20) + "…")).join(", ")}</span><button class="btn small danger" data-rmconn="${id}|${e.target}">Remove</button></div>`).join("")}
-        ${inE.map((e) => `<div class="dir"><span class="arrow-t">← ${esc(nm(e.source))}</span><span class="faint mono" style="flex:1">${e.keys.map((k) => esc(k.fingerprint.slice(0, 20) + "…")).join(", ")}</span><button class="btn small danger" data-rmconn="${e.source}|${id}">Remove</button></div>`).join("")}
+        ${outE.map((e) => `<div class="dir"><span class="arrow-t">→ ${esc(nm(e.target))}</span><span class="faint mono" style="flex:1 1 0">${e.keys.map((k) => esc(k.fingerprint.slice(0, 20) + "…")).join(", ")}</span><button class="btn small danger" data-rmconn="${id}|${e.target}">Remove</button></div>`).join("")}
+        ${inE.map((e) => `<div class="dir"><span class="arrow-t">← ${esc(nm(e.source))}</span><span class="faint mono" style="flex:1 1 0">${e.keys.map((k) => esc(k.fingerprint.slice(0, 20) + "…")).join(", ")}</span><button class="btn small danger" data-rmconn="${e.source}|${id}">Remove</button></div>`).join("")}
         ${!outE.length && !inE.length ? `<div class="faint">No SSH connections with other systems.</div>` : ""}
         </div>
         ${others.length ? `<div class="row" style="margin-top:10px"><span class="muted">Let this system SSH into</span><select id="addTo-${id}">${others.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join("")}</select><button class="btn small" data-addconn="${id}">${ICON.plus}Connect</button></div>` : ""}
@@ -901,7 +913,7 @@ async function envSubmit(body) {
     const parts = Object.entries(counts).map(([k, v]) => `${k} on ${v}`);
     toast(`${body.name}: ${parts.join(", ")}. Applies within seconds on systems that are up.`);
   } catch (e) { toast(e.message, "error"); }
-  setTimeout(refresh, 1500);
+  setTimeout(refreshNow, 1500); setTimeout(refreshNow, 6000);
   refresh();
 }
 
@@ -917,8 +929,10 @@ function switchView(v) {
 }
 
 let refreshing = false;
+// after a change: also redraw open system cards right away
+function refreshNow() { $$(".sys-row").forEach((r) => { r.__detailAt = 0; }); refresh(); }
 async function refresh(full = false) {
-  if (refreshing || !session.key) return;
+  if (refreshing || !session.key || document.hidden) return;
   refreshing = true;
   try {
     const [sys, cfg] = await Promise.all([api("GET", "/api/systems"), full || !state.cfgLoaded ? api("GET", "/api/config") : null]);
@@ -926,7 +940,7 @@ async function refresh(full = false) {
     state.systems = sys.systems; state.now = sys.now; state.lastOk = Date.now();
     if (state.view !== "dashboard" || !state.graph || full) await graph.load().catch(() => {});
     if (dlg.isOpen && !full) return;
-    if (state.view === "dashboard") { renderDashboard(); if (full || Date.now() - (state.lastAvail || 0) > 15000) { state.lastAvail = Date.now(); renderDashAvail(); } }
+    if (state.view === "dashboard") { renderDashboard(); if (full || Date.now() - (state.lastAvail || 0) > 60000) { state.lastAvail = Date.now(); renderDashAvail(); } }
     if (state.view === "systems") renderSystems();
     if (state.view === "connections" && full) graph.draw();
     $("#liveDot").classList.remove("stale"); $("#sessionBtn").title = "Live. Session, API key and install command";
@@ -1024,6 +1038,17 @@ function sessionDialog() {
 
 function init() {
   bindWelcome();
+  $("#sysList").addEventListener("change", (e) => {
+    if (!e.target.classList.contains("sel")) return;
+    const id = e.target.closest(".sys-row").dataset.id;
+    if (e.target.checked) state.selected.add(id); else state.selected.delete(id);
+    updateSelection();
+  });
+  // Nothing runs while the tab is in the background.
+  document.addEventListener("visibilitychange", () => {
+    document.body.classList.toggle("tab-hidden", document.hidden);
+    if (!document.hidden) refresh(true);
+  });
   $("#sessionBtn").addEventListener("click", sessionDialog);
   setupSegmented($("#tabs"), (b) => switchView(b.dataset.view));
   graph.init();

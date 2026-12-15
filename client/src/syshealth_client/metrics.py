@@ -226,7 +226,7 @@ class Collector:
                         pass
             arc = {
                 "size": stats.get("size", 0), "target": stats.get("c", 0),
-                "max": stats.get("c_max", 0), "hits": stats.get("hits", 0),
+                "max": stats.get("c_max", 0), "min": stats.get("c_min", 0), "hits": stats.get("hits", 0),
                 "misses": stats.get("misses", 0),
                 "l2_size": stats.get("l2_size", 0),
             }
@@ -257,10 +257,29 @@ class Collector:
         data["disk_io"] = self._disk_io(dt)
         data["files"], data["proc_io"] = self._processes(dt)
         data["zfs"] = self._zfs(dt)
+        _discount_arc(data["memory"], data["zfs"])
         data["ts"] = now
         data["interval"] = dt
         self._last_t = now
         return data
+
+
+def _discount_arc(mem: dict, zfs: dict | None) -> None:
+    """Count the shrinkable part of the ZFS ARC as free, like htop does.
+
+    Linux reports the ARC as used memory (it is not in MemAvailable), so a box
+    with a big ARC looks almost full although the ARC gives memory back on demand.
+    """
+    arc = (zfs or {}).get("arc") or {}
+    size = arc.get("size") or 0
+    reclaimable = max(0, size - (arc.get("min") or 0))
+    mem["arc"] = size
+    mem["arc_adjusted"] = True
+    if not reclaimable or not mem.get("total"):
+        return
+    mem["available"] = min(mem["total"], mem["available"] + reclaimable)
+    mem["used"] = mem["total"] - mem["available"]
+    mem["percent"] = round(mem["used"] / mem["total"] * 100, 1)
 
 
 def _limits_from_proc(pid: int) -> tuple[int | None, int | None]:

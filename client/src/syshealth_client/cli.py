@@ -83,6 +83,24 @@ def _install_cron(target: Target) -> None:
     print(f"Added @reboot and per-minute watchdog entries to your crontab. Logs: {log_file}")
 
 
+def _stop_running(target: Target) -> None:
+    """Stop a running client (e.g. an older version) so the new one takes over."""
+    import time
+
+    pid = running_pid(target)
+    if not pid or pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    for _ in range(50):
+        if not running_pid(target):
+            break
+        time.sleep(0.1)
+    print(f"Stopped the running client (pid {pid}).")
+
+
 def _start_background(target: Target) -> None:
     log_file = state_dir(target) / "client.log"
     subprocess.Popen(_python_cmd("run", "--single", "--log-file", str(log_file)),
@@ -147,6 +165,7 @@ def cmd_install(args: argparse.Namespace) -> int:
             return 1
         _install_cron(target)
         if not use_systemd:
+            _stop_running(target)
             _start_background(target)
             print("Started it in the background.")
     print("\nOnly your own processes' open files and I/O are visible without root.")
