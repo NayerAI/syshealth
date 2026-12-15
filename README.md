@@ -30,6 +30,11 @@ editing across many systems at once.
   session; the session button top right shows the key and a ready-to-copy
   install command, and lets you leave. Each session sees only its own
   systems, so several people can share one server. Keys are stored hashed.
+* **Client updates**: every system shows its client version, with an
+  "update to x.y.z" badge when PyPI or GitHub main has a newer one. *Update
+  clients* in the Systems tab (all, or only the ticked systems) or the button
+  on a system's page makes the clients upgrade themselves and restart.
+  Clients older than 0.1.2 need the install command re-run once.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems

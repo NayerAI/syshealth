@@ -326,6 +326,7 @@ table.t .bar { width: 90px; display: inline-block; vertical-align: middle; margi
 .env-row td.val { max-width: 440px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .env-row .actions { opacity: .35; transition: opacity .15s; white-space: nowrap; text-align: right; }
 .env-row:hover .actions { opacity: 1; }
+.chip.update, .pill.update { color: var(--accent); background: rgba(37, 125, 224, .12); }
 .secret { letter-spacing: .15em; color: var(--text-tertiary); cursor: pointer; }
 .cmd-status { font-size: 11.5px; }
 

@@ -112,6 +112,7 @@ const tip = {
 
 // ================================================================== state
 const state = {
+  clients: {},
   view: "dashboard",
   systems: [],
   now: Date.now() / 1000,
@@ -660,7 +661,7 @@ function renderSystems() {
     setHTML(row.querySelector(".sys-row-head"), `
       <input type="checkbox" class="sel" ${state.selected.has(s.id) ? "checked" : ""} aria-label="Select ${esc(s.name)}">
       ${ICON.chev}
-      <div style="min-width:0"><div class="title">${esc(s.name)}</div><div class="sub">${esc(s.username || "")}@${esc(s.hostname)} · ${esc(s.ips.join(", "))}</div></div>
+      <div style="min-width:0"><div class="title">${esc(s.name)} ${outdated(s) ? `<span class="chip update" title="Client ${esc(s.client_version)}, latest is ${esc(state.clients.latest)}">update to ${esc(state.clients.latest)}</span>` : ""}</div><div class="sub">${esc(s.username || "")}@${esc(s.hostname)} · ${esc(s.ips.join(", "))} · client ${esc(s.client_version || "?")}</div></div>
       <div>${statusPill(s.status)}</div>
       ${["cpu", "mem", "disk"].map((k) => `<div class="mini"><div class="t"><span>${k === "cpu" ? "CPU" : k === "mem" ? "Memory" : "Disk"}</span><b>${fmtPct(s[k])}</b></div>
         <div class="bar ${level(s[k], k === "disk" ? 85 : 80, k === "disk" ? 95 : 92)}"><span style="width:${Math.min(100, s[k] || 0)}%"></span></div></div>`).join("")}
@@ -724,6 +725,7 @@ async function renderDetail(id) {
   el.innerHTML = `
     <div class="row" style="margin-top:14px; flex-wrap: wrap">
       <span class="muted">${esc(st.os || "")} · kernel ${esc(st.kernel || "?")} · ${fmtNum(cpu.count)} CPUs · ${fmtBytes(mem.total)} RAM · up ${st.boot_time ? fmtDur(Date.now() / 1000 - st.boot_time) : "?"} · client ${esc(s.client_version || "?")}</span>
+      ${outdated(s) ? `<button class="btn small" data-act="update">Update client to ${esc(state.clients.latest)}</button>` : ""}
       <div class="spacer"></div>
       <div class="segmented range" data-range="sys"></div>
       <button class="btn small" data-act="rename">${ICON.edit}Rename</button>
@@ -823,6 +825,7 @@ async function renderDetail(id) {
   }));
   $('[data-act="addenv"]', el).addEventListener("click", () => envDialog([id], null));
   $('[data-act="rename"]', el).addEventListener("click", () => renameDialog(s));
+  $('[data-act="update"]', el)?.addEventListener("click", () => updateDialog([id]));
   $('[data-act="forget"]', el).addEventListener("click", async () => {
     if (await confirmDialog(`Remove ${s.name}?`, "This deletes its history from the dashboard. If its client is still running, it shows up again with the next heartbeat.", "Remove")) {
       await api("DELETE", `/api/systems/${id}`); state.open.delete(id); refresh();
@@ -832,11 +835,49 @@ async function renderDetail(id) {
   $("[data-addconn]", el)?.addEventListener("click", () => connectSystems(id, $(`#addTo-${id}`, el).value));
 }
 
+// ========================================================= client updates
+const vt = (v) => (v || "").split(/\D+/).filter(Boolean).slice(0, 3).map(Number);
+function vcmp(a, b) {
+  const x = vt(a), y = vt(b);
+  for (let i = 0; i < 3; i++) { const d = (x[i] || 0) - (y[i] || 0); if (d) return d; }
+  return 0;
+}
+const outdated = (s) => !!(state.clients?.latest && s.client_version && vcmp(s.client_version, state.clients.latest) < 0);
+const canSelfUpdate = (s) => vcmp(s.client_version, state.clients?.self_update_since || "0.1.2") >= 0;
+function renderUpdateButton() {
+  const n = state.systems.filter(outdated).length;
+  const b = $("#updClients");
+  b.hidden = !n;
+  b.textContent = `Update clients (${n} outdated)`;
+}
+function updateDialog(ids) {
+  const list = state.systems.filter((s) => ids.includes(s.id));
+  const latest = state.clients?.latest;
+  const what = (s) => !outdated(s) ? `<span class="faint">up to date</span>`
+    : canSelfUpdate(s) ? (s.status === "up" ? "<b>will update</b>" : "<b>updates when it's back up</b>")
+    : `<span style="color:var(--warning-text)">too old, re-run the install command once</span>`;
+  const n = list.filter((s) => outdated(s) && canSelfUpdate(s)).length;
+  dlg.open(`<h2>Update clients to ${esc(latest || "?")}</h2>
+    <div class="muted">Each client upgrades itself and restarts within a few seconds. Settings, keys and history stay as they are.</div>
+    <div class="body"><div class="preview">${list.map((s) => `<div class="r"><span>${esc(s.name)} <span class="faint">${esc(s.client_version || "?")}</span></span><span>${what(s)}</span></div>`).join("")}</div></div>
+    <div class="foot"><button class="btn" data-close>Cancel</button><button class="btn primary" id="updGo" ${n ? "" : "disabled"}>Update ${n} client${n === 1 ? "" : "s"}</button></div>`,
+  (root) => $("#updGo", root).addEventListener("click", async () => {
+    dlg.close();
+    try {
+      const r = await api("POST", "/api/clients/update", { systems: ids });
+      const q = r.results.filter((x) => x.result === "queued").length;
+      toast(`Updating ${q} client${q === 1 ? "" : "s"} to ${r.latest}.`);
+    } catch (e) { toast(e.message, "error"); }
+    refreshNow(); setTimeout(refreshNow, 15000); setTimeout(refreshNow, 45000);
+  }));
+}
+
 function describeCmd(c) {
   const p = c.payload || {};
   switch (c.kind) {
     case "env_set": return `Set <span class="mono">${esc(p.name)}</span>`;
     case "env_delete": return `Delete <span class="mono">${esc(p.name)}</span>`;
+    case "self_update": return `Update client to ${esc(p.version)}`;
     case "env_rename": return `Rename <span class="mono">${esc(p.name)}</span> to <span class="mono">${esc(p.new_name)}</span>`;
     case "authorized_key_add": return `Authorize key from ${esc(graph.name(p.source))}`;
     case "authorized_key_remove": return `Remove key of ${esc(graph.name(p.source))}`;
@@ -937,11 +978,15 @@ async function refresh(full = false) {
   try {
     const [sys, cfg] = await Promise.all([api("GET", "/api/systems"), full || !state.cfgLoaded ? api("GET", "/api/config") : null]);
     if (cfg) { state.config = cfg; state.cfgLoaded = true; }
+    if (full || Date.now() - (state.clientsAt || 0) > 600000) {
+      state.clientsAt = Date.now();
+      api("GET", "/api/clients").then((c) => { state.clients = c; renderUpdateButton(); }).catch(() => {});
+    }
     state.systems = sys.systems; state.now = sys.now; state.lastOk = Date.now();
     if (state.view !== "dashboard" || !state.graph || full) await graph.load().catch(() => {});
     if (dlg.isOpen && !full) return;
     if (state.view === "dashboard") { renderDashboard(); if (full || Date.now() - (state.lastAvail || 0) > 60000) { state.lastAvail = Date.now(); renderDashAvail(); } }
-    if (state.view === "systems") renderSystems();
+    if (state.view === "systems") { renderSystems(); renderUpdateButton(); }
     if (state.view === "connections" && full) graph.draw();
     $("#liveDot").classList.remove("stale"); $("#sessionBtn").title = "Live. Session, API key and install command";
   } catch (e) {
@@ -1059,6 +1104,7 @@ function init() {
   });
   $("#bulkSet").addEventListener("click", () => envDialog([...state.selected], null, "set"));
   $("#bulkDel").addEventListener("click", () => envDialog([...state.selected], null, "delete"));
+  $("#updClients").addEventListener("click", () => updateDialog(state.selected.size ? [...state.selected] : state.systems.map((s) => s.id)));
   addEventListener("resize", () => { $$(".segmented").forEach(placeLens); });
   setInterval(() => refresh(false), 5000);
   if (session.key) enter(); else showWelcome();

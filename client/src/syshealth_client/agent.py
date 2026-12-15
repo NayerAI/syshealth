@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, bashrc, sshkeys
+from . import __version__, bashrc, sshkeys, update
 from .metrics import Collector
 
 log = logging.getLogger("syshealth")
@@ -172,6 +172,7 @@ class Agent:
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._file_lock = threading.Lock()
+        self._restart = False
 
     # --------------------------------------------------------------- payload
     def snapshot(self) -> dict:
@@ -217,6 +218,13 @@ class Agent:
                     return True, f"{p['name']} was not set"
                 write_atomic(self.target.bashrc, new, self.target, 0o644)
                 return True, f"{p['name']} renamed to {p['new_name']}"
+            if kind == "self_update":
+                spec = p.get("spec") or update.PYPI_NAME
+                if p.get("version") and p["version"] == __version__:
+                    return True, f"already on {__version__}"
+                ok, msg = update.upgrade(spec, self.target.home, run_as=self.target.name)
+                self._restart = ok
+                return ok, msg
             if kind == "authorized_key_add":
                 ak = self.target.authorized_keys
                 if not self.target.ssh_dir.exists():
@@ -253,6 +261,8 @@ class Agent:
                                          {"id": self.id, "ok": ok, "message": msg})
                     except Exception as e:
                         log.warning("could not report command result: %s", e)
+                    if self._restart:
+                        update.restart()
                 if cmds:
                     self._wake.set()  # send fresh state right away
             except Exception as e:

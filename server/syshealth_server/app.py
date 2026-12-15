@@ -9,6 +9,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import re
+import threading
+import urllib.request
 import secrets
 import uuid
 import json
@@ -646,6 +649,94 @@ def env_op(op: EnvOp, sid: str = Depends(current_session)):
             queue(r["id"], "env_rename", {"name": op.name, "new_name": op.new_name, "value": value})
             results.append({"id": r["id"], "name": _name(r), "result": "rename"})
     return {"ok": True, "results": results}
+
+
+# --------------------------------------------------------- client updates
+PYPI_JSON = "https://pypi.org/pypi/syshealth-client/json"
+GITHUB_INIT = "https://raw.githubusercontent.com/NayerAI/syshealth/main/client/src/syshealth_client/__init__.py"
+GITHUB_SPEC = "syshealth-client @ https://github.com/NayerAI/syshealth/archive/refs/heads/main.tar.gz#subdirectory=client"
+SELF_UPDATE_SINCE = (0, 1, 2)  # first client version that understands "self_update"
+_latest: dict = {"at": 0.0}
+_latest_lock = threading.Lock()
+
+
+def _vtuple(v: Optional[str]) -> tuple:
+    try:
+        return tuple(int(x) for x in re.findall(r"\d+", v or "")[:3])
+    except ValueError:
+        return ()
+
+
+def _fetch(url: str) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "syshealth-server"})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        return r.read().decode()
+
+
+def latest_client() -> dict:
+    """Newest client on PyPI or GitHub main (cached 30 min, failures 5 min)."""
+    pinned_v, pinned_spec = os.environ.get("SYSHEALTH_CLIENT_VERSION"), os.environ.get("SYSHEALTH_CLIENT_SPEC")
+    if pinned_v:  # pin clients to a version (and optionally a pip/uv spec)
+        return {"version": pinned_v, "source": "pinned", "spec": pinned_spec or f"syshealth-client=={pinned_v}"}
+    with _latest_lock:
+        if time.time() - _latest["at"] < (1800 if _latest.get("version") else 300):
+            return {k: v for k, v in _latest.items() if k != "at"}
+        found = []
+        try:
+            found.append((json.loads(_fetch(PYPI_JSON))["info"]["version"], "pypi"))
+        except Exception:
+            pass
+        try:
+            m = re.search(r'__version__\s*=\s*"([^"]+)"', _fetch(GITHUB_INIT))
+            if m:
+                found.append((m.group(1), "github"))
+        except Exception:
+            pass
+        if found:
+            # prefer PyPI when both have the newest version
+            version, source = max(found, key=lambda f: (_vtuple(f[0]), f[1] == "pypi"))
+            spec = f"syshealth-client=={version}" if source == "pypi" else GITHUB_SPEC
+            _latest.update(version=version, source=source, spec=spec)
+        else:
+            _latest.update(version=None, source=None, spec=None)
+        _latest["at"] = time.time()
+        return {k: v for k, v in _latest.items() if k != "at"}
+
+
+@app.get("/api/clients")
+def clients_info(sid: str = Depends(current_session)):
+    info = latest_client()
+    return {"latest": info.get("version"), "source": info.get("source"),
+            "self_update_since": ".".join(map(str, SELF_UPDATE_SINCE))}
+
+
+class UpdateIn(BaseModel):
+    systems: list[str] | Literal["all"]
+
+
+@app.post("/api/clients/update")
+def update_clients(body: UpdateIn, sid: str = Depends(current_session)):
+    info = latest_client()
+    if not info.get("version"):
+        raise HTTPException(503, "Could not look up the latest client version (PyPI and GitHub unreachable)")
+    latest = _vtuple(info["version"])
+    rows = db.q("SELECT id, hostname, display_name, client_version FROM systems WHERE session_id=?", (sid,))
+    if body.systems != "all":
+        wanted = set(body.systems)
+        rows = [r for r in rows if r["id"] in wanted]
+    results = []
+    for r in rows:
+        v = _vtuple(r["client_version"])
+        if v >= latest:
+            res = "current"
+        elif v < SELF_UPDATE_SINCE:
+            res = "manual"  # too old to update itself: re-run the install command once
+        else:
+            db.x("DELETE FROM commands WHERE system_id=? AND kind='self_update' AND status='pending'", (r["id"],))
+            queue(r["id"], "self_update", {"spec": info["spec"], "version": info["version"]})
+            res = "queued"
+        results.append({"id": r["id"], "name": _name(r), "version": r["client_version"], "result": res})
+    return {"latest": info["version"], "results": results}
 
 
 _HERE = Path(__file__).resolve().parent
