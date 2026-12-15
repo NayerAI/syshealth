@@ -1,0 +1,22 @@
+[project]
+name = "syshealth-client"
+dynamic = ["version"]
+description = "Agent for the SysHealth dashboard: heartbeats with system health, SSH keys and bashrc env management"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["psutil>=5.9"]
+classifiers = [
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Monitoring",
+]
+
+[project.scripts]
+syshealth-client = "syshealth_client.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/syshealth_client/__init__.py"

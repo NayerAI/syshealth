@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SysHealth</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%235a7dff'/%3E%3Cpath d='M5 17h6l3-7 4 13 3-6h6' stroke='white' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="backdrop" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+
+  <header class="top glass">
+    <div class="brand">
+      <span class="brand-mark"><svg viewBox="0 0 32 32" width="18" height="18"><path d="M3 17h7l3-8 5 15 3-7h8" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      SysHealth
+    </div>
+    <nav class="tabs segmented" role="tablist" id="tabs">
+      <span class="lens"></span>
+      <button role="tab" data-view="dashboard" aria-selected="true">Dashboard</button>
+      <button role="tab" data-view="connections" aria-selected="false">Connections</button>
+      <button role="tab" data-view="systems" aria-selected="false">Systems</button>
+    </nav>
+    <div class="top-right"><span class="live-dot" id="liveDot"></span><span id="liveText">Live</span></div>
+  </header>
+
+  <main>
+    <!-- ======================================================= Dashboard -->
+    <section class="view active" id="view-dashboard">
+      <div class="tiles" id="tiles"></div>
+      <div class="dash-grid">
+        <div class="glass card">
+          <div class="section-head">
+            <h2>Availability</h2>
+            <div class="spacer"></div>
+            <div class="segmented range" data-range="dash"></div>
+          </div>
+          <div id="dashAvail"></div>
+        </div>
+        <div class="glass card">
+          <div class="section-head"><h2>Alerts</h2><div class="spacer"></div><span class="muted" id="alertCount"></span></div>
+          <div class="alerts" id="alerts"></div>
+        </div>
+      </div>
+      <div class="section-head" style="margin: 22px 4px 12px"><h2>Systems</h2></div>
+      <div class="sys-cards" id="sysCards"></div>
+    </section>
+
+    <!-- ===================================================== Connections -->
+    <section class="view" id="view-connections">
+      <div class="glass graph-wrap">
+        <div class="graph-toolbar">
+          <div class="segmented" id="graphMode">
+            <span class="lens"></span>
+            <button data-mode="connect" aria-selected="true">Connect</button>
+            <button data-mode="arrange" aria-selected="false">Arrange</button>
+          </div>
+          <span class="graph-hint" id="graphHint">Drag from one system to another to let it SSH there. Click a line to remove it.</span>
+          <div class="spacer"></div>
+          <button class="btn small" id="graphRelayout">Auto layout</button>
+        </div>
+        <svg id="graph"></svg>
+        <div class="graph-legend glass">
+          <span class="muted">A</span> → <span class="muted">B</span> means a public key of A is in B's <span class="mono">authorized_keys</span>, so A can SSH into B.
+          Dashed lines are changes the client hasn't applied yet.
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================= Systems -->
+    <section class="view" id="view-systems">
+      <div class="glass sys-toolbar">
+        <input type="checkbox" id="selAll" title="Select all">
+        <span class="muted" id="selCount">0 selected</span>
+        <button class="btn small" id="bulkSet" disabled>Set variable…</button>
+        <button class="btn small danger" id="bulkDel" disabled>Delete variable…</button>
+        <div class="spacer"></div>
+        <input type="search" id="sysFilter" placeholder="Filter systems">
+      </div>
+      <div class="sys-list" id="sysList"></div>
+    </section>
+  </main>
+
+  <dialog id="dialog"><div class="glass dlg" id="dialogBody"></div></dialog>
+  <div class="tooltip" id="tooltip"></div>
+  <div class="toasts" id="toasts"></div>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

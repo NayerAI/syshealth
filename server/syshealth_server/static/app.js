@@ -1,0 +1,928 @@
+// SysHealth dashboard. Plain ES module, no build step.
+
+// =================================================================== utils
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+function fmtBytes(n, digits = 1) {
+  if (n == null || isNaN(n)) return "–";
+  const u = ["B", "KB", "MB", "GB", "TB", "PB"];
+  let i = 0;
+  while (Math.abs(n) >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i === 0 ? 0 : digits)} ${u[i]}`;
+}
+const fmtRate = (n) => (n == null ? "–" : `${fmtBytes(n)}/s`);
+const fmtPct = (n, d = 0) => (n == null || isNaN(n) ? "–" : `${Number(n).toFixed(d)}%`);
+const fmtNum = (n, d = 0) => (n == null || isNaN(n) ? "–" : Number(n).toLocaleString(undefined, { maximumFractionDigits: d, minimumFractionDigits: d }));
+function fmtDur(sec) {
+  sec = Math.max(0, Math.round(sec));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m} min`;
+  const h = Math.floor(m / 60);
+  if (h < 48) return `${h} h ${m % 60} min`;
+  return `${Math.floor(h / 24)} d ${h % 24} h`;
+}
+const ago = (ts) => (ts ? `${fmtDur(Date.now() / 1000 - ts)} ago` : "never");
+function fmtTime(ts, withDate) {
+  const d = new Date(ts * 1000);
+  const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return withDate ? `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${t}` : t;
+}
+const level = (v, warn, crit) => (v == null ? "" : v >= crit ? "crit" : v >= warn ? "warn" : "");
+const isSecret = (name) => /(PASS|SECRET|TOKEN|KEY|API|CREDENTIAL|PRIVATE)/i.test(name);
+
+const ICON = {
+  up: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor" opacity=".2"/><path d="M4.5 8.2l2.3 2.3 4.7-4.9" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  down: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="7" fill="currentColor" opacity=".2"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+  warning: '<svg viewBox="0 0 16 16" class="icon"><path d="M8 1.5l7 12.5H1z" fill="currentColor"/><path d="M8 6v3.6M8 11.6v.4" stroke="#fff" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  critical: '<svg viewBox="0 0 16 16" class="icon"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M8 4.5v4.2M8 11v.4" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/></svg>',
+  pending: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none" stroke-dasharray="3 3"/></svg>',
+  chev: '<svg class="chev" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  edit: '<svg viewBox="0 0 16 16"><path d="M10.5 2.5l3 3L6 13H3v-3z" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linejoin="round"/></svg>',
+  trash: '<svg viewBox="0 0 16 16"><path d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.7 9h5.6l.7-9" stroke="currentColor" stroke-width="1.6" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  plus: '<svg viewBox="0 0 16 16"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>',
+};
+const statusPill = (s) => `<span class="pill ${s}">${ICON[s] || ""}${s === "up" ? "Up" : s === "down" ? "Down" : esc(s)}</span>`;
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method, headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let data = null;
+  try { data = await res.json(); } catch { /* empty */ }
+  if (!res.ok) {
+    const err = new Error((data && (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail))) || res.statusText);
+    err.status = res.status; err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function toast(msg, kind = "") {
+  const el = document.createElement("div");
+  el.className = `toast glass ${kind}`;
+  el.textContent = msg;
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), kind === "error" ? 7000 : 4000);
+}
+
+// ================================================================= tooltip
+const tip = {
+  el: null,
+  show(html, x, y) {
+    this.el ||= $("#tooltip");
+    this.el.innerHTML = html;
+    this.el.classList.add("show");
+    const r = this.el.getBoundingClientRect();
+    let left = x + 14, top = y + 14;
+    if (left + r.width > innerWidth - 8) left = x - r.width - 14;
+    if (top + r.height > innerHeight - 8) top = y - r.height - 14;
+    this.el.style.left = `${left}px`; this.el.style.top = `${top}px`;
+  },
+  hide() { (this.el ||= $("#tooltip")).classList.remove("show"); },
+};
+
+// ================================================================== state
+const state = {
+  view: "dashboard",
+  systems: [],
+  now: Date.now() / 1000,
+  config: { interval: 15, down_after: 60 },
+  dashHours: 24,
+  sysHours: 24,
+  open: new Set(),
+  selected: new Set(),
+  details: new Map(),
+  graph: null,
+  lastOk: 0,
+};
+const RANGES = [[24, "24 h"], [24 * 7, "7 d"], [24 * 30, "30 d"]];
+
+// ============================================================== segmented
+function placeLens(seg) {
+  const lens = $(".lens", seg);
+  const btn = $('button[aria-selected="true"]', seg);
+  if (!lens || !btn) return;
+  lens.style.left = `${btn.offsetLeft}px`;
+  lens.style.width = `${btn.offsetWidth}px`;
+}
+function setupSegmented(seg, onPick) {
+  seg.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    $$("button", seg).forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+    placeLens(seg);
+    onPick(b);
+  });
+  requestAnimationFrame(() => placeLens(seg));
+}
+function rangeControl(el, current, onPick) {
+  el.innerHTML = `<span class="lens"></span>` + RANGES.map(([h, l]) =>
+    `<button data-h="${h}" aria-selected="${h === current}">${l}</button>`).join("");
+  if (!el.dataset.bound) {
+    el.dataset.bound = "1";
+    setupSegmented(el, (b) => onPick(Number(b.dataset.h)));
+  }
+  requestAnimationFrame(() => placeLens(el));
+}
+
+// ================================================================== charts
+/** Line chart with crosshair tooltip. One y-axis; series share a unit. */
+function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 150, gap }) {
+  const W = Math.max(260, el.clientWidth || 480), H = height;
+  const m = { l: 34, r: 10, t: 10, b: 22 };
+  const iw = W - m.l - m.r, ih = H - m.t - m.b;
+  let max = yMax;
+  if (max == null) {
+    max = Math.max(1, ...series.flatMap((s) => s.points.map((p) => p[1] ?? 0)));
+    max = niceCeil(max);
+  }
+  const x = (t) => m.l + ((t - start) / (end - start)) * iw;
+  const y = (v) => m.t + ih - (Math.min(v, max) / max) * ih;
+  const ticksY = [0, max / 2, max];
+  const ticksX = timeTicks(start, end, 4);
+  const withDate = end - start > 86400 * 1.5;
+  const fmtV = (v) => (unit === "%" ? fmtPct(v, v < 10 ? 1 : 0) : fmtNum(v, 2));
+  const paths = series.map((s) => {
+    let d = "", prev = null;
+    for (const [t, v] of s.points) {
+      if (v == null) { prev = null; continue; }
+      const cmd = prev == null || (gap && t - prev > gap) ? "M" : "L";
+      d += `${cmd}${x(t).toFixed(1)},${y(v).toFixed(1)}`;
+      prev = t;
+    }
+    return `<path class="line" d="${d}" stroke="${s.color}"/>`;
+  }).join("");
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(series.map((s) => s.name).join(", "))} chart">
+    <g class="axis">
+      ${ticksY.map((v) => `<line class="gridline" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/>
+        <text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${unit === "%" ? Math.round(v) + "%" : fmtNum(v, 1)}</text>`).join("")}
+      ${ticksX.map((t) => `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${fmtTime(t, withDate)}</text>`).join("")}
+    </g>
+    ${paths}
+    <line class="xhair" y1="${m.t}" y2="${m.t + ih}" x1="0" x2="0" visibility="hidden"/>
+    <g class="dots"></g>
+    <rect x="${m.l}" y="${m.t}" width="${iw}" height="${ih}" fill="transparent"/>
+  </svg>`;
+  const svg = $("svg", el), xh = $(".xhair", el), dots = $(".dots", el);
+  const ref = series[0]?.points || [];
+  $("rect", svg).addEventListener("mousemove", (ev) => {
+    if (!ref.length) return;
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * W;
+    const t = start + ((px - m.l) / iw) * (end - start);
+    let best = 0;
+    for (let i = 1; i < ref.length; i++) if (Math.abs(ref[i][0] - t) < Math.abs(ref[best][0] - t)) best = i;
+    const tt = ref[best][0];
+    xh.setAttribute("x1", x(tt)); xh.setAttribute("x2", x(tt)); xh.setAttribute("visibility", "visible");
+    dots.innerHTML = series.map((s) => {
+      const p = s.points[best];
+      return p && p[1] != null ? `<circle cx="${x(p[0])}" cy="${y(p[1])}" r="4" fill="${s.color}" stroke="${css("--glass-strong") || "#fff"}" stroke-width="2"/>` : "";
+    }).join("");
+    tip.show(`<div class="tt-title">${fmtTime(tt, true)}</div>` + series.map((s) => {
+      const p = s.points[best];
+      return `<div class="tt-row"><span><span class="sw" style="background:${s.color}"></span>${esc(s.name)}</span><b>${p ? fmtV(p[1]) : "–"}</b></div>`;
+    }).join(""), ev.clientX, ev.clientY);
+  });
+  $("rect", svg).addEventListener("mouseleave", () => { tip.hide(); dots.innerHTML = ""; xh.setAttribute("visibility", "hidden"); });
+}
+function niceCeil(v) {
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const f of [1, 2, 2.5, 5, 10]) if (f * p >= v) return f * p;
+  return 10 * p;
+}
+function timeTicks(start, end, n) {
+  const span = end - start;
+  const steps = [300, 900, 1800, 3600, 7200, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400];
+  const step = steps.find((s) => span / s <= n) || steps[steps.length - 1];
+  const off = new Date().getTimezoneOffset() * 60;
+  const out = [];
+  for (let t = Math.ceil((start - off) / step) * step + off; t < end; t += step) if (t > start + span * 0.04 && t < end - span * 0.04) out.push(t);
+  return out;
+}
+
+/** Availability timeline: one track per system, up = green, down = red (hatched). */
+function availChart(el, data, { names = true } = {}) {
+  const { start, end, systems } = data;
+  if (!systems.length) { el.innerHTML = `<div class="empty">No systems yet.</div>`; return; }
+  const pct = (t) => ((t - start) / (end - start)) * 100;
+  const withDate = end - start > 86400 * 1.5;
+  const ticks = [start, start + (end - start) / 4, start + (end - start) / 2, start + (3 * (end - start)) / 4, end];
+  el.innerHTML = `<div class="avail" style="${names ? "" : "grid-template-columns: 1fr 64px"}">
+    ${systems.map((s, i) => `
+      ${names ? `<div class="an" title="${esc(s.name)}">${esc(s.name)}</div>` : ""}
+      <div class="avail-track" data-i="${i}" role="img" aria-label="${esc(s.name)} availability ${fmtPct(s.uptime_pct, 2)}">
+        ${s.up.map(([a, b]) => `<div class="seg up" style="left:${pct(a)}%;width:${Math.max(0.15, pct(b) - pct(a))}%"></div>`).join("")}
+        ${s.down.map(([a, b]) => `<div class="seg down" style="left:${pct(a)}%;width:${Math.max(0.3, pct(b) - pct(a))}%"></div>`).join("")}
+      </div>
+      <div class="ap">${fmtPct(s.uptime_pct, s.uptime_pct != null && s.uptime_pct < 99.95 ? 2 : 1)}</div>`).join("")}
+    <div class="avail-axis" style="${names ? "" : "grid-column:1"}">${ticks.map((t) => `<span>${fmtTime(t, withDate)}</span>`).join("")}</div>
+  </div>
+  <div class="legend" style="margin-top:10px">
+    <span><span class="sw" style="background:var(--good)"></span>Up</span>
+    <span><span class="sw" style="background:var(--critical)"></span>Down (no heartbeat)</span>
+    <span><span class="sw" style="background:var(--inset)"></span>Not monitored yet</span>
+  </div>`;
+  $$(".avail-track", el).forEach((tr) => {
+    const s = systems[Number(tr.dataset.i)];
+    tr.addEventListener("mousemove", (ev) => {
+      const r = tr.getBoundingClientRect();
+      const t = start + ((ev.clientX - r.left) / r.width) * (end - start);
+      const seg = s.down.find(([a, b]) => t >= a && t <= b) ? ["Down", s.down.find(([a, b]) => t >= a && t <= b)]
+        : s.up.find(([a, b]) => t >= a && t <= b) ? ["Up", s.up.find(([a, b]) => t >= a && t <= b)] : null;
+      const body = seg
+        ? `<div class="tt-row"><span>${seg[0] === "Down" ? statusPill("down") : statusPill("up")}</span><b>${fmtDur(seg[1][1] - seg[1][0])}</b></div>
+           <div class="muted">${fmtTime(seg[1][0], true)} – ${fmtTime(seg[1][1], true)}</div>`
+        : `<div class="muted">Not monitored at ${fmtTime(t, true)}</div>`;
+      tip.show(`<div class="tt-title">${esc(s.name)}</div>${body}`, ev.clientX, ev.clientY);
+    });
+    tr.addEventListener("mouseleave", () => tip.hide());
+  });
+}
+
+const meter = (k, v, warn = 80, crit = 92) => `<div class="meter"><span class="k">${k}</span>
+  <div class="bar ${level(v, warn, crit)}"><span style="width:${Math.min(100, v || 0)}%"></span></div>
+  <span class="v">${fmtPct(v)}</span></div>`;
+
+// =============================================================== dashboard
+async function renderDashboard() {
+  const sys = state.systems;
+  const up = sys.filter((s) => s.status === "up");
+  const down = sys.filter((s) => s.status === "down");
+  const alerts = up.flatMap((s) => s.alerts.map((a) => ({ ...a, sys: s })));
+  const avgCpu = up.length ? up.reduce((a, s) => a + (s.cpu || 0), 0) / up.length : null;
+  $("#tiles").innerHTML = `
+    <div class="glass tile"><div class="label">Systems up</div><div class="value">${up.length}<span class="faint" style="font-size:20px"> / ${sys.length}</span></div><div class="sub">reporting heartbeats</div></div>
+    <div class="glass tile"><div class="label">Down</div><div class="value" style="color:${down.length ? "var(--critical-text)" : "inherit"}">${down.length}</div><div class="sub">${down.length ? esc(down.map((s) => s.name).join(", ")) : "all systems reporting"}</div></div>
+    <div class="glass tile"><div class="label">Alerts</div><div class="value">${alerts.length}</div><div class="sub">${alerts.filter((a) => a.level === "critical").length} critical</div></div>
+    <div class="glass tile"><div class="label">Average CPU</div><div class="value">${fmtPct(avgCpu)}</div><div class="sub">across systems that are up</div></div>`;
+  $("#alertCount").textContent = alerts.length ? `${alerts.length}` : "";
+  alerts.sort((a, b) => (a.level === b.level ? 0 : a.level === "critical" ? -1 : 1));
+  $("#alerts").innerHTML = alerts.length
+    ? alerts.map((a) => `<div class="alert ${a.level}" data-id="${a.sys.id}">${ICON[a.level]}
+        <div><div class="sys">${esc(a.sys.name)} <span class="pill ${a.level}" style="margin-left:4px">${a.level === "critical" ? "Critical" : "Warning"}</span></div>
+        <div class="muted">${esc(a.text)}</div></div></div>`).join("")
+    : `<div class="empty">No alerts. Open files, disk I/O, ARC hit rate, memory and disk space look fine.</div>`;
+  $$("#alerts .alert").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
+
+  $("#sysCards").innerHTML = sys.length ? sys.map((s) => {
+    const chips = [];
+    if (s.fd_max_pct != null) chips.push([`Open files ${fmtPct(s.fd_max_pct)} of limit`, level(s.fd_max_pct, 80, 95)]);
+    if (s.io_util != null) chips.push([`Disk busy ${fmtPct(s.io_util)}`, level(s.io_util, 70, 90)]);
+    if (s.arc_hit != null) chips.push([`ARC hit ${fmtPct(s.arc_hit)}`, s.arc_hit < 50 ? "crit" : s.arc_hit < 80 ? "warn" : ""]);
+    return `<div class="glass sys-card ${s.status}" data-id="${s.id}">
+      <div class="head"><span class="name" title="${esc(s.hostname)}">${esc(s.name)}</span><div class="spacer"></div>${statusPill(s.status)}</div>
+      <div class="meters">${meter("CPU", s.cpu)}${meter("Mem", s.mem)}${meter("Disk", s.disk, 85, 95)}</div>
+      <div class="chips">${chips.map(([t, l]) => `<span class="chip ${l === "crit" ? "critical" : l === "warn" ? "warning" : ""}">${t}</span>`).join("")}</div>
+      <div class="meta"><span>${esc(s.ips[0] || s.hostname)}</span><span>${s.status === "up" ? `load ${fmtNum(s.load?.[0], 2)}` : `last seen ${ago(s.last_seen)}`}</span></div>
+    </div>`;
+  }).join("") : `<div class="glass card empty" style="grid-column: 1/-1">No systems have reported yet. Install the client on an agent:
+      <div class="mono" style="margin-top:10px">uv tool install syshealth-client &amp;&amp; syshealth-client install</div></div>`;
+  $$("#sysCards .sys-card").forEach((el) => el.addEventListener("click", () => openSystem(el.dataset.id)));
+}
+async function renderDashAvail() {
+  rangeControl($('[data-range="dash"]'), state.dashHours, (h) => { state.dashHours = h; renderDashAvail(); });
+  try {
+    const data = await api("GET", `/api/availability?hours=${state.dashHours}`);
+    availChart($("#dashAvail"), data);
+  } catch (e) { $("#dashAvail").innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+}
+
+function openSystem(id) {
+  state.open.add(id);
+  switchView("systems");
+  setTimeout(() => document.getElementById(`sys-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" }), 120);
+}
+
+// ================================================================= dialogs
+const dlg = {
+  el: null,
+  open(html, bind) {
+    this.el ||= $("#dialog");
+    $("#dialogBody").innerHTML = html;
+    if (!this.el.open) this.el.showModal();
+    $$("[data-close]", this.el).forEach((b) => b.addEventListener("click", () => this.close()));
+    bind?.($("#dialogBody"));
+    $("input:not([type=checkbox]):not([type=radio]), textarea", this.el)?.focus();
+  },
+  close() { this.el?.close(); },
+  get isOpen() { return !!this.el?.open; },
+};
+function confirmDialog(title, text, okLabel, danger = true) {
+  return new Promise((resolve) => {
+    dlg.open(`<h2>${esc(title)}</h2><div class="body"><div class="muted">${text}</div></div>
+      <div class="foot"><button class="btn" data-close>Cancel</button><button class="btn ${danger ? "danger solid" : "primary"}" id="dlgOk">${esc(okLabel)}</button></div>`,
+    (root) => {
+      $("#dlgOk", root).addEventListener("click", () => { resolve(true); dlg.close(); });
+      $("#dialog").addEventListener("close", () => resolve(false), { once: true });
+    });
+  });
+}
+
+// ================================================================== graph
+const NODE_W = 168, NODE_H = 56;
+const graph = {
+  svg: null, nodes: [], edges: [], pending: [], pos: {}, mode: "connect", drag: null, size: { w: 800, h: 600 },
+
+  init() {
+    this.svg = $("#graph");
+    setupSegmented($("#graphMode"), (b) => {
+      this.mode = b.dataset.mode;
+      $("#graphHint").textContent = this.mode === "connect"
+        ? "Drag from one system to another to let it SSH there. Click a line to remove it."
+        : "Drag systems to arrange them. The layout is saved.";
+    });
+    $("#graphRelayout").addEventListener("click", () => { this.autoLayout(true); this.saveLayout(); this.draw(); });
+    this.svg.addEventListener("pointerdown", (e) => this.onDown(e));
+    this.svg.addEventListener("pointermove", (e) => this.onMove(e));
+    this.svg.addEventListener("pointerup", (e) => this.onUp(e));
+    this.svg.addEventListener("pointercancel", () => { this.drag = null; this.draw(); });
+    new ResizeObserver(() => { if (state.view === "connections") this.draw(); }).observe(this.svg);
+  },
+
+  async load() {
+    const g = await api("GET", "/api/graph");
+    state.graph = g;
+    if (this.drag) return;
+    this.nodes = g.nodes; this.edges = g.edges; this.pending = g.pending;
+    for (const [k, v] of Object.entries(g.layout || {})) if (!this.pos[k] || !this._dirty) this.pos[k] = v;
+    this.autoLayout(false);
+    this.draw();
+    for (const f of g.failed || []) {
+      if (this._seenFail?.has(f.id)) continue;
+      (this._seenFail ||= new Set()).add(f.id);
+      if (this._loadedOnce) toast(`Could not ${f.op} connection on ${this.name(f.target)}: ${f.result}`, "error");
+    }
+    this._loadedOnce = true;
+  },
+
+  name(id) { return this.nodes.find((n) => n.id === id)?.name || "unknown"; },
+
+  autoLayout(force) {
+    const missing = this.nodes.filter((n) => !this.pos[n.id]);
+    if (!force && !missing.length) return;
+    const N = this.nodes.length;
+    const R = Math.max(160, N * 42);
+    const list = force ? this.nodes : missing;
+    list.forEach((n, i) => {
+      const a = (2 * Math.PI * (this.nodes.indexOf(n))) / Math.max(1, N) - Math.PI / 2;
+      this.pos[n.id] = { x: Math.cos(a) * R * 1.3, y: Math.sin(a) * R * 0.8 };
+    });
+    if (!force) return;
+    // a short force pass: repel all nodes, pull connected ones together
+    const ids = this.nodes.map((n) => n.id);
+    for (let it = 0; it < 250; it++) {
+      const f = Object.fromEntries(ids.map((id) => [id, { x: 0, y: 0 }]));
+      for (let i = 0; i < ids.length; i++) for (let j = i + 1; j < ids.length; j++) {
+        const a = this.pos[ids[i]], b = this.pos[ids[j]];
+        let dx = a.x - b.x, dy = a.y - b.y; const d2 = Math.max(100, dx * dx + dy * dy); const d = Math.sqrt(d2);
+        const k = 60000 / d2; dx /= d; dy /= d;
+        f[ids[i]].x += dx * k; f[ids[i]].y += dy * k; f[ids[j]].x -= dx * k; f[ids[j]].y -= dy * k;
+      }
+      for (const e of this.edges) {
+        const a = this.pos[e.source], b = this.pos[e.target]; if (!a || !b) continue;
+        const dx = b.x - a.x, dy = b.y - a.y; const d = Math.hypot(dx, dy) || 1; const k = (d - 260) * 0.02;
+        f[e.source].x += (dx / d) * k; f[e.source].y += (dy / d) * k; f[e.target].x -= (dx / d) * k; f[e.target].y -= (dy / d) * k;
+      }
+      for (const id of ids) {
+        const p = this.pos[id];
+        p.x += Math.max(-20, Math.min(20, f[id].x - p.x * 0.004));
+        p.y += Math.max(-20, Math.min(20, f[id].y - p.y * 0.006));
+      }
+    }
+  },
+
+  async saveLayout() {
+    try { await api("PUT", "/api/graph/layout", this.pos); } catch (e) { toast(`Layout not saved: ${e.message}`, "error"); }
+  },
+
+  pt(e) {
+    const p = this.svg.createSVGPoint(); p.x = e.clientX; p.y = e.clientY;
+    return p.matrixTransform(this.svg.getScreenCTM().inverse());
+  },
+  nodeAt(p) {
+    for (const n of [...this.nodes].reverse()) {
+      const q = this.pos[n.id];
+      if (q && Math.abs(p.x - q.x) <= NODE_W / 2 && Math.abs(p.y - q.y) <= NODE_H / 2) return n;
+    }
+    return null;
+  },
+
+  onDown(e) {
+    const p = this.pt(e);
+    const n = this.nodeAt(p);
+    if (!n) return;
+    this.svg.setPointerCapture(e.pointerId);
+    const move = this.mode === "arrange" || e.shiftKey;
+    this.drag = { node: n, move, start: p, cur: p, moved: false, off: { x: p.x - this.pos[n.id].x, y: p.y - this.pos[n.id].y } };
+    tip.hide();
+  },
+  onMove(e) {
+    const p = this.pt(e);
+    if (!this.drag) {
+      const n = this.nodeAt(p);
+      $$(".node", this.svg).forEach((el) => el.classList.toggle("hover", !!n && el.dataset.id === n.id));
+      return;
+    }
+    const d = this.drag;
+    d.cur = p;
+    if (Math.hypot(p.x - d.start.x, p.y - d.start.y) > 4) d.moved = true;
+    if (d.move) { this.pos[d.node.id] = { x: p.x - d.off.x, y: p.y - d.off.y }; this._dirty = true; }
+    this.draw();
+  },
+  onUp(e) {
+    const d = this.drag; this.drag = null;
+    if (!d) return;
+    const p = this.pt(e);
+    if (d.move) { if (d.moved) this.saveLayout(); this.draw(); if (!d.moved) this.nodeInfo(d.node); return; }
+    const target = this.nodeAt(p);
+    this.draw();
+    if (!d.moved) { this.nodeInfo(d.node); return; }
+    if (target && target.id !== d.node.id) connectSystems(d.node.id, target.id);
+  },
+
+  nodeInfo(n) {
+    const out = this.edges.filter((e) => e.source === n.id).map((e) => this.name(e.target));
+    const inc = this.edges.filter((e) => e.target === n.id).map((e) => this.name(e.source));
+    dlg.open(`<h2>${esc(n.name)}</h2><div class="muted">${esc(n.username || "")}@${esc(n.hostname)} · ${esc(n.ips.join(", ") || "no IP")}</div>
+      <div class="body">
+        <div><h3>Public keys</h3>${n.keys.length ? n.keys.map((k) => `<div class="mono">${esc(k.type)} ${esc(k.fingerprint)} <span class="faint">${esc(k.comment || k.file || "")}</span></div>`).join("") : `<div class="muted">No public keys in ~/.ssh</div>`}</div>
+        <div class="row"><div style="flex:1"><h3>Can SSH into</h3>${out.length ? esc(out.join(", ")) : '<span class="faint">nothing</span>'}</div>
+        <div style="flex:1"><h3>Reachable from</h3>${inc.length ? esc(inc.join(", ")) : '<span class="faint">nothing</span>'}</div></div>
+      </div>
+      <div class="foot"><button class="btn" data-close>Close</button><button class="btn primary" id="goSys">Open system</button></div>`,
+    (root) => $("#goSys", root).addEventListener("click", () => { dlg.close(); openSystem(n.id); }));
+  },
+
+  edgeDialog(a, b) {
+    const ab = this.edges.find((e) => e.source === a && e.target === b);
+    const ba = this.edges.find((e) => e.source === b && e.target === a);
+    const dir = (e, s, t) => e ? `<div class="dir"><span class="arrow-t">${esc(this.name(s))} → ${esc(this.name(t))}</span>
+        <span class="mono faint" style="flex:1;overflow:hidden;text-overflow:ellipsis">${e.keys.map((k) => esc(k.fingerprint)).join(", ")}</span>
+        <button class="btn small danger" data-del="${s}|${t}">Remove</button></div>` : "";
+    dlg.open(`<h2>SSH connection</h2><div class="muted">Removing a direction deletes the source's public key from the target's <span class="mono">authorized_keys</span>.</div>
+      <div class="body">${dir(ab, a, b)}${dir(ba, b, a)}</div>
+      <div class="foot"><button class="btn" data-close>Close</button>${ab && ba ? `<button class="btn danger solid" id="delBoth">Remove both directions</button>` : ""}</div>`,
+    (root) => {
+      $$("[data-del]", root).forEach((btn) => btn.addEventListener("click", async () => {
+        const [s, t] = btn.dataset.del.split("|");
+        await removeConnection(s, t); dlg.close();
+      }));
+      $("#delBoth", root)?.addEventListener("click", async () => {
+        await removeConnection(a, b); await removeConnection(b, a); dlg.close();
+      });
+    });
+  },
+
+  draw() {
+    if (!this.svg || state.view !== "connections") return;
+    const r = this.svg.getBoundingClientRect();
+    const w = r.width || 800, h = r.height || 600;
+    this.svg.setAttribute("viewBox", `${-w / 2} ${-h / 2} ${w} ${h}`);
+    const has = (s, t) => this.edges.some((e) => e.source === s && e.target === t);
+    const removing = new Set(this.pending.filter((p) => p.op === "remove").map((p) => `${p.source}|${p.target}`));
+    const all = [
+      ...this.edges.map((e) => ({ ...e, cls: removing.has(`${e.source}|${e.target}`) ? "removing" : "" })),
+      ...this.pending.filter((p) => p.op === "add" && !has(p.source, p.target) && p.source)
+        .map((p) => ({ source: p.source, target: p.target, cls: "pending", keys: [] })),
+    ];
+    const pairs = new Set(all.map((e) => `${e.source}|${e.target}`));
+    const edgeSvg = all.map((e) => {
+      const a = this.pos[e.source], b = this.pos[e.target];
+      if (!a || !b) return "";
+      const both = pairs.has(`${e.target}|${e.source}`);
+      return `<g class="edge-g" data-s="${e.source}" data-t="${e.target}">
+        <path class="edge-hit" d="${this.edgePath(a, b, both ? 26 : 0)}"/>
+        <path class="edge ${e.cls}" d="${this.edgePath(a, b, both ? 26 : 0)}" marker-end="url(#${e.cls === "pending" ? "arrowA" : "arrow"})"/></g>`;
+    }).join("");
+    let dragSvg = "";
+    const d = this.drag;
+    let targetId = null;
+    if (d && !d.move && d.moved) {
+      const a = this.pos[d.node.id];
+      const t = this.nodeAt(d.cur);
+      targetId = t && t.id !== d.node.id ? t.id : null;
+      const end = targetId ? this.clip(a, this.pos[targetId]) : d.cur;
+      dragSvg = `<path class="drag-line" d="M${a.x},${a.y}L${end.x},${end.y}" marker-end="url(#arrowA)"/>`;
+    }
+    const nodeSvg = this.nodes.map((n) => {
+      const p = this.pos[n.id]; if (!p) return "";
+      const cls = ["node", n.status, d?.node.id === n.id && !d.move && d.moved ? "source" : "", targetId === n.id ? "target" : ""].join(" ");
+      const color = n.status === "up" ? "var(--good)" : "var(--critical)";
+      return `<g class="${cls}" data-id="${n.id}" transform="translate(${p.x},${p.y})">
+        <rect class="bubble" x="${-NODE_W / 2}" y="${-NODE_H / 2}" width="${NODE_W}" height="${NODE_H}" rx="18"/>
+        <rect class="rim" x="${-NODE_W / 2 + 1.5}" y="${-NODE_H / 2 + 1.5}" width="${NODE_W - 3}" height="${NODE_H / 2}" rx="16"/>
+        <circle cx="${-NODE_W / 2 + 17}" cy="-6" r="5" fill="${color}"/>
+        <text class="n" x="6" y="-2">${esc(trunc(n.name, 18))}</text>
+        <text class="s" x="6" y="15">${n.status === "down" ? "Down" : esc(trunc(n.ips[0] || n.hostname, 22))} · ${n.keys.length} key${n.keys.length === 1 ? "" : "s"}</text>
+      </g>`;
+    }).join("");
+    this.svg.innerHTML = `<defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow" d="M0,0L10,5L0,10z"/></marker>
+        <marker id="arrowA" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path class="arrow-accent" d="M0,0L10,5L0,10z"/></marker>
+        <filter id="nodeShadow" x="-30%" y="-40%" width="160%" height="200%"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-opacity=".16"/></filter>
+      </defs>
+      ${this.nodes.length ? "" : `<text x="0" y="0" text-anchor="middle" fill="var(--text-tertiary)">No systems yet</text>`}
+      <g>${edgeSvg}</g>${dragSvg}<g>${nodeSvg}</g>`;
+    $$(".edge-g", this.svg).forEach((g) => {
+      g.addEventListener("click", () => this.edgeDialog(g.dataset.s, g.dataset.t));
+      g.addEventListener("mousemove", (ev) => tip.show(`${esc(this.name(g.dataset.s))} → ${esc(this.name(g.dataset.t))}<div class="muted">Click to remove</div>`, ev.clientX, ev.clientY));
+      g.addEventListener("mouseleave", () => tip.hide());
+    });
+  },
+
+  // point where the segment from the center of a towards b leaves b's box
+  clip(a, b, pad = 6) {
+    const dx = a.x - b.x, dy = a.y - b.y;
+    const sx = (NODE_W / 2 + pad) / Math.abs(dx || 1e-9), sy = (NODE_H / 2 + pad) / Math.abs(dy || 1e-9);
+    const s = Math.min(sx, sy, 1);
+    return { x: b.x + dx * s, y: b.y + dy * s };
+  },
+  edgePath(a, b, bend) {
+    const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy) || 1;
+    const nx = -dy / len, ny = dx / len;
+    const c = { x: (a.x + b.x) / 2 + nx * bend, y: (a.y + b.y) / 2 + ny * bend };
+    const inBox = (p, q, pad) => Math.abs(p.x - q.x) <= NODE_W / 2 + pad && Math.abs(p.y - q.y) <= NODE_H / 2 + pad;
+    const at = (t) => ({ x: (1 - t) ** 2 * a.x + 2 * (1 - t) * t * c.x + t * t * b.x, y: (1 - t) ** 2 * a.y + 2 * (1 - t) * t * c.y + t * t * b.y });
+    let t0 = 0, t1 = 1;
+    while (t0 < 0.5 && inBox(at(t0), a, 3)) t0 += 0.005;
+    while (t1 > 0.5 && inBox(at(t1), b, 7)) t1 -= 0.005;
+    // control point of the trimmed sub-curve (blossom of t0, t1)
+    const p0 = at(t0), p2 = at(t1);
+    const w0 = (1 - t0) * (1 - t1), w1 = (1 - t0) * t1 + t0 * (1 - t1), w2 = t0 * t1;
+    const ctrl = { x: w0 * a.x + w1 * c.x + w2 * b.x, y: w0 * a.y + w1 * c.y + w2 * b.y };
+    return `M${p0.x.toFixed(1)},${p0.y.toFixed(1)}Q${ctrl.x.toFixed(1)},${ctrl.y.toFixed(1)} ${p2.x.toFixed(1)},${p2.y.toFixed(1)}`;
+  },
+};
+const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
+
+async function connectSystems(sourceId, targetId, fingerprint) {
+  const src = state.graph?.nodes.find((n) => n.id === sourceId);
+  const tgt = state.graph?.nodes.find((n) => n.id === targetId);
+  if (state.graph?.edges.some((e) => e.source === sourceId && e.target === targetId)) {
+    toast(`${src?.name} can already SSH into ${tgt?.name}.`); return;
+  }
+  if (src && !src.keys.length) { toast(`${src.name} has no SSH public key (~/.ssh/*.pub). Create one with ssh-keygen first.`, "error"); return; }
+  if (!fingerprint && src && src.keys.length > 1) {
+    let pick = src.keys[0].fingerprint;
+    dlg.open(`<h2>Choose a key</h2><div class="muted">${esc(src.name)} has ${src.keys.length} public keys. Which one should ${esc(tgt?.name)} accept?</div>
+      <div class="body">${src.keys.map((k, i) => `<label class="choice ${i === 0 ? "selected" : ""}">
+          <input type="radio" name="key" value="${esc(k.fingerprint)}" ${i === 0 ? "checked" : ""}>
+          <div><div><b>${esc(k.file || k.type)}</b> <span class="faint">${esc(k.type)}</span></div>
+          <div class="mono faint">${esc(k.fingerprint)}</div>${k.comment ? `<div class="muted">${esc(k.comment)}</div>` : ""}</div></label>`).join("")}</div>
+      <div class="foot"><button class="btn" data-close>Cancel</button><button class="btn primary" id="useKey">Connect</button></div>`,
+    (root) => {
+      $$("input[name=key]", root).forEach((r) => r.addEventListener("change", () => {
+        pick = r.value; $$(".choice", root).forEach((c) => c.classList.toggle("selected", c.contains(r)));
+      }));
+      $("#useKey", root).addEventListener("click", () => { dlg.close(); connectSystems(sourceId, targetId, pick); });
+    });
+    return;
+  }
+  try {
+    await api("POST", "/api/connections", { source: sourceId, target: targetId, fingerprint });
+    toast(`Adding ${src?.name}'s key to ${tgt?.name}. It applies within seconds while ${tgt?.name} is up.`);
+  } catch (e) {
+    if (e.status === 409 && e.data?.keys) { src.keys = e.data.keys; return connectSystems(sourceId, targetId); }
+    toast(e.message, "error");
+  }
+  refresh();
+}
+async function removeConnection(s, t) {
+  try {
+    await api("DELETE", `/api/connections?source=${encodeURIComponent(s)}&target=${encodeURIComponent(t)}`);
+    toast(`Removing ${graph.name(s)} → ${graph.name(t)}.`);
+  } catch (e) { toast(e.message, "error"); }
+  refresh();
+}
+
+// ================================================================ systems
+function renderSystems() {
+  const filter = $("#sysFilter").value.trim().toLowerCase();
+  const list = state.systems.filter((s) => !filter || `${s.name} ${s.hostname} ${s.ips.join(" ")}`.toLowerCase().includes(filter));
+  const root = $("#sysList");
+  if (!state.systems.length) { root.innerHTML = `<div class="glass card empty">No systems have reported yet.</div>`; return; }
+  const ids = list.map((s) => s.id);
+  // drop rows that are gone
+  $$(".sys-row", root).forEach((el) => { if (!ids.includes(el.dataset.id)) el.remove(); });
+  list.forEach((s, i) => {
+    let row = document.getElementById(`sys-${s.id}`);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "glass sys-row"; row.id = `sys-${s.id}`; row.dataset.id = s.id;
+      row.innerHTML = `<div class="sys-row-head"></div><div class="sys-detail"></div>`;
+      row.querySelector(".sys-row-head").addEventListener("click", (e) => {
+        if (e.target.closest("input")) return;
+        if (state.open.has(s.id)) state.open.delete(s.id); else state.open.add(s.id);
+        row.classList.toggle("open", state.open.has(s.id));
+        if (state.open.has(s.id)) renderDetail(s.id);
+      });
+    }
+    if (root.children[i] !== row) root.insertBefore(row, root.children[i] || null);
+    row.classList.toggle("open", state.open.has(s.id));
+    const alerts = s.alerts.length;
+    row.querySelector(".sys-row-head").innerHTML = `
+      <input type="checkbox" class="sel" ${state.selected.has(s.id) ? "checked" : ""} aria-label="Select ${esc(s.name)}">
+      ${ICON.chev}
+      <div style="min-width:0"><div class="title">${esc(s.name)}</div><div class="sub">${esc(s.username || "")}@${esc(s.hostname)} · ${esc(s.ips.join(", "))}</div></div>
+      <div>${statusPill(s.status)}</div>
+      ${["cpu", "mem", "disk"].map((k) => `<div class="mini"><div class="t"><span>${k === "cpu" ? "CPU" : k === "mem" ? "Memory" : "Disk"}</span><b>${fmtPct(s[k])}</b></div>
+        <div class="bar ${level(s[k], k === "disk" ? 85 : 80, k === "disk" ? 95 : 92)}"><span style="width:${Math.min(100, s[k] || 0)}%"></span></div></div>`).join("")}
+      <div class="seen" style="text-align:right">${alerts ? `<span class="pill ${s.alerts.some((a) => a.level === "critical") ? "critical" : "warning"}">${alerts} alert${alerts > 1 ? "s" : ""}</span>` : s.pending ? `<span class="pill pending">${ICON.pending}${s.pending} pending</span>` : `<span class="faint" style="font-size:12px">${s.status === "up" ? "seen " + ago(s.last_seen) : "down since " + ago(s.last_seen).replace(" ago", "")}</span>`}</div>`;
+    row.querySelector(".sel").addEventListener("change", (e) => {
+      if (e.target.checked) state.selected.add(s.id); else state.selected.delete(s.id);
+      updateSelection();
+    });
+    if (state.open.has(s.id) && !row.contains(document.activeElement)) renderDetail(s.id);
+  });
+  updateSelection();
+}
+function updateSelection() {
+  for (const id of [...state.selected]) if (!state.systems.some((s) => s.id === id)) state.selected.delete(id);
+  const n = state.selected.size;
+  $("#selCount").textContent = `${n} selected`;
+  $("#bulkSet").disabled = $("#bulkDel").disabled = n === 0;
+  const all = $("#selAll");
+  all.checked = n > 0 && n === state.systems.length;
+  all.indeterminate = n > 0 && n < state.systems.length;
+}
+
+async function renderDetail(id) {
+  const row = document.getElementById(`sys-${id}`);
+  if (!row) return;
+  const el = row.querySelector(".sys-detail");
+  let s, hist, avail, cmds;
+  try {
+    [s, hist, avail, cmds] = await Promise.all([
+      api("GET", `/api/systems/${id}`),
+      api("GET", `/api/systems/${id}/history?hours=${state.sysHours}`),
+      api("GET", `/api/availability?hours=${state.sysHours}&system=${id}`),
+      api("GET", `/api/commands?system=${id}&limit=12`),
+    ]);
+  } catch (e) { el.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  state.details.set(id, s);
+  if (row.contains(document.activeElement) && document.activeElement.tagName !== "BUTTON") return;
+  const st = s.state || {};
+  const mem = st.memory || {};
+  const cpu = st.cpu || {};
+  const files = st.files || {};
+  const zfs = st.zfs;
+  const g = state.graph;
+  const nm = (x) => g?.nodes.find((n) => n.id === x)?.name || "unknown";
+  const outE = (g?.edges || []).filter((e) => e.source === id);
+  const inE = (g?.edges || []).filter((e) => e.target === id);
+  // keys in authorized_keys that don't belong to a known system
+  const knownFps = new Set((g?.nodes || []).flatMap((n) => n.keys.map((k) => k.fingerprint)));
+  const foreign = (s.ssh?.authorized_keys || []).filter((k) => !knownFps.has(k.fingerprint));
+  const others = state.systems.filter((x) => x.id !== id && !outE.some((e) => e.target === x.id));
+  const hasArc = zfs && zfs.arc;
+  const samples = hist.samples;
+  const pts = (k) => samples.map((p) => [p.ts, p[k]]);
+  const gap = Math.max(hist.bucket * 2.5, state.config.down_after);
+
+  el.innerHTML = `
+    <div class="row" style="margin-top:14px; flex-wrap: wrap">
+      <span class="muted">${esc(st.os || "")} · kernel ${esc(st.kernel || "?")} · ${fmtNum(cpu.count)} CPUs · ${fmtBytes(mem.total)} RAM · up ${st.boot_time ? fmtDur(Date.now() / 1000 - st.boot_time) : "?"} · client ${esc(s.client_version || "?")}</span>
+      <div class="spacer"></div>
+      <div class="segmented range" data-range="sys"></div>
+      <button class="btn small" data-act="rename">${ICON.edit}Rename</button>
+      <button class="btn small danger" data-act="forget">${ICON.trash}Remove</button>
+    </div>
+    <div class="detail-grid">
+      <div class="panel span-3"><h3>CPU</h3><div class="big">${fmtPct(s.cpu)}</div>
+        <dl class="kv"><dt>Load (1/5/15)</dt><dd>${(cpu.load || []).map((v) => fmtNum(v, 2)).join(" / ")}</dd><dt>I/O wait</dt><dd>${fmtPct(cpu.iowait, 1)}</dd><dt>Steal</dt><dd>${fmtPct(cpu.steal, 1)}</dd></dl></div>
+      <div class="panel span-3"><h3>Memory</h3><div class="big">${fmtPct(mem.percent)}</div>
+        <dl class="kv"><dt>Used</dt><dd>${fmtBytes(mem.used)} of ${fmtBytes(mem.total)}</dd><dt>Available</dt><dd>${fmtBytes(mem.available)}</dd><dt>Swap</dt><dd>${fmtBytes(mem.swap_used)} (${fmtPct(mem.swap_percent)})</dd></dl></div>
+      <div class="panel span-3"><h3>Open files</h3><div class="big">${fmtPct(s.fd_max_pct)}</div>
+        <dl class="kv"><dt>Worst process</dt><dd>${esc(files.processes?.[0] ? `${files.processes[0].name} ${files.processes[0].fds}/${files.processes[0].soft}` : "–")}</dd>
+        <dt>System handles</dt><dd>${files.system ? `${fmtNum(files.system.allocated)} / ${files.system.max > 1e15 ? "unlimited" : fmtNum(files.system.max)}` : "–"}</dd>
+        <dt>Not readable</dt><dd>${fmtNum(files.permission_denied)} of ${fmtNum(files.scanned)} procs</dd></dl></div>
+      <div class="panel span-3"><h3>${hasArc ? "ZFS ARC" : "Disk I/O"}</h3>
+        ${hasArc ? `<div class="big">${fmtPct(zfs.arc.hit_rate, 1)}</div><dl class="kv"><dt>Hit rate (demand)</dt><dd>${fmtPct(zfs.arc.demand_hit_rate, 1)}</dd><dt>ARC size</dt><dd>${fmtBytes(zfs.arc.size)} of ${fmtBytes(zfs.arc.max)}</dd><dt>Reads</dt><dd>${fmtNum(zfs.arc.reads_per_s)}/s</dd></dl>`
+        : `<div class="big">${fmtPct(s.io_util)}</div><dl class="kv"><dt>Busiest disk</dt><dd>${esc(st.disk_io?.[0]?.device || "–")}</dd><dt>Await</dt><dd>${fmtNum(st.disk_io?.[0]?.await_ms, 1)} ms</dd></dl>`}</div>
+
+      <div class="panel span-6"><h3>CPU and memory</h3><div class="chart" data-chart="cpumem"></div>
+        <div class="legend"><span><span class="sw" style="background:var(--series-1)"></span>CPU</span><span><span class="sw" style="background:var(--series-2)"></span>Memory</span></div></div>
+      <div class="panel span-6"><h3>Availability</h3><div data-chart="avail" style="margin-top:8px"></div></div>
+      <div class="panel span-4"><h3>Highest open files, % of limit</h3><div class="chart" data-chart="fd"></div></div>
+      <div class="panel span-4"><h3>Busiest disk, % utilization</h3><div class="chart" data-chart="io"></div></div>
+      <div class="panel span-4"><h3>${hasArc ? "ZFS ARC hit rate" : "CPU I/O wait"}</h3><div class="chart" data-chart="arc"></div></div>
+
+      <div class="panel span-12"><h3>Open files per process</h3><div class="tbl-scroll">
+        ${files.processes?.length ? `<table class="t"><thead><tr><th>Process</th><th class="num">PID</th><th>User</th><th class="num">Open</th><th class="num">Soft limit</th><th class="num">Hard limit</th><th class="num">Used</th></tr></thead><tbody>
+        ${files.processes.map((p) => `<tr><td class="cmd" title="${esc(p.cmd)}"><b>${esc(p.name)}</b> <span class="faint mono">${esc(p.cmd)}</span></td><td class="num">${p.pid}</td><td>${esc(p.user)}</td>
+          <td class="num">${fmtNum(p.fds)}</td><td class="num">${p.soft < 0 ? "unlimited" : fmtNum(p.soft)}</td><td class="num">${p.hard < 0 ? "unlimited" : fmtNum(p.hard)}</td>
+          <td class="num">${fmtPct(p.percent, 1)}<span class="bar ${level(p.percent, 80, 95)}"><span style="width:${Math.min(100, p.percent)}%"></span></span></td></tr>`).join("")}
+        </tbody></table>` : `<div class="empty">No process data.</div>`}
+        ${files.permission_denied ? `<div class="faint" style="margin-top:6px;font-size:12px">${files.permission_denied} processes of other users can't be read. Install the client with sudo to include them.</div>` : ""}
+      </div></div>
+
+      <div class="panel span-6"><h3>Disk I/O (like iostat -x)</h3><div class="tbl-scroll">
+        ${st.disk_io?.length ? `<table class="t"><thead><tr><th>Device</th><th class="num">Read</th><th class="num">Write</th><th class="num">r/s</th><th class="num">w/s</th><th class="num">await</th><th class="num">%util</th></tr></thead><tbody>
+        ${st.disk_io.map((d) => `<tr><td class="mono">${esc(d.device)}</td><td class="num">${fmtRate(d.read_bps)}</td><td class="num">${fmtRate(d.write_bps)}</td><td class="num">${fmtNum(d.read_iops)}</td><td class="num">${fmtNum(d.write_iops)}</td><td class="num">${fmtNum(d.await_ms, 1)} ms</td>
+          <td class="num">${fmtPct(d.util)}<span class="bar ${level(d.util, 70, 90)}"><span style="width:${Math.min(100, d.util)}%"></span></span></td></tr>`).join("")}</tbody></table>` : `<div class="empty">Waiting for a second sample.</div>`}
+      </div></div>
+      <div class="panel span-6"><h3>Processes doing I/O (like iotop -o)</h3><div class="tbl-scroll">
+        ${st.proc_io?.length ? `<table class="t"><thead><tr><th>Process</th><th class="num">PID</th><th class="num">Read</th><th class="num">Write</th></tr></thead><tbody>
+        ${st.proc_io.map((p) => `<tr><td class="cmd" title="${esc(p.cmd)}"><b>${esc(p.name)}</b> <span class="faint mono">${esc(p.cmd)}</span></td><td class="num">${p.pid}</td><td class="num">${fmtRate(p.read_bps)}</td><td class="num">${fmtRate(p.write_bps)}</td></tr>`).join("")}</tbody></table>` : `<div class="empty">No process I/O in the last interval.</div>`}
+      </div></div>
+
+      ${zfs ? `<div class="panel span-12"><h3>ZFS pools (like zpool iostat)</h3><div class="tbl-scroll">
+        ${zfs.pools?.length ? `<table class="t"><thead><tr><th>Pool</th><th>Health</th><th class="num">Used</th><th class="num">Free</th><th class="num">Frag</th><th class="num">Read ops/s</th><th class="num">Write ops/s</th><th class="num">Read</th><th class="num">Write</th></tr></thead><tbody>
+        ${zfs.pools.map((p) => `<tr><td class="mono">${esc(p.name)}</td><td>${p.health === "ONLINE" ? statusPill("up").replace("Up", "Online") : `<span class="pill critical">${ICON.critical}${esc(p.health)}</span>`}</td>
+          <td class="num">${fmtBytes(p.alloc)} (${fmtPct(p.cap)})</td><td class="num">${fmtBytes(p.free)}</td><td class="num">${fmtPct(p.frag)}</td><td class="num">${fmtNum(p.read_ops)}</td><td class="num">${fmtNum(p.write_ops)}</td><td class="num">${fmtRate(p.read_bps)}</td><td class="num">${fmtRate(p.write_bps)}</td></tr>`).join("")}
+        </tbody></table>` : `<div class="empty">zpool not available to the client.</div>`}</div></div>` : ""}
+
+      <div class="panel span-6"><h3>Filesystems</h3>
+        <table class="t"><thead><tr><th>Mount</th><th>Type</th><th class="num">Used</th><th class="num">Size</th><th class="num">Full</th></tr></thead><tbody>
+        ${(st.disks || []).map((d) => `<tr><td class="mono" title="${esc(d.device)}">${esc(d.mount)}</td><td>${esc(d.fstype)}</td><td class="num">${fmtBytes(d.used)}</td><td class="num">${fmtBytes(d.total)}</td>
+          <td class="num">${fmtPct(d.percent)}<span class="bar ${level(d.percent, 85, 95)}"><span style="width:${d.percent}%"></span></span></td></tr>`).join("")}</tbody></table></div>
+
+      <div class="panel span-6"><h3>SSH connections</h3>
+        <div style="display:grid;gap:6px">
+        ${outE.map((e) => `<div class="dir"><span class="arrow-t">→ ${esc(nm(e.target))}</span><span class="faint mono" style="flex:1">${e.keys.map((k) => esc(k.fingerprint.slice(0, 20) + "…")).join(", ")}</span><button class="btn small danger" data-rmconn="${id}|${e.target}">Remove</button></div>`).join("")}
+        ${inE.map((e) => `<div class="dir"><span class="arrow-t">← ${esc(nm(e.source))}</span><span class="faint mono" style="flex:1">${e.keys.map((k) => esc(k.fingerprint.slice(0, 20) + "…")).join(", ")}</span><button class="btn small danger" data-rmconn="${e.source}|${id}">Remove</button></div>`).join("")}
+        ${!outE.length && !inE.length ? `<div class="faint">No SSH connections with other systems.</div>` : ""}
+        </div>
+        ${others.length ? `<div class="row" style="margin-top:10px"><span class="muted">Let this system SSH into</span><select id="addTo-${id}">${others.map((o) => `<option value="${o.id}">${esc(o.name)}</option>`).join("")}</select><button class="btn small" data-addconn="${id}">${ICON.plus}Connect</button></div>` : ""}
+        <h3 style="margin-top:14px">Own public keys</h3>
+        ${(s.ssh?.public_keys || []).map((k) => `<div class="mono" style="font-size:12px">${esc(k.file)} · ${esc(k.type)} · ${esc(k.fingerprint)}</div>`).join("") || `<div class="faint">None in ~/.ssh</div>`}
+        ${foreign.length ? `<h3 style="margin-top:14px">Other authorized keys</h3>${foreign.map((k) => `<div class="mono" style="font-size:12px">${esc(k.type)} · ${esc(k.fingerprint)} <span class="faint">${esc(k.comment)}</span></div>`).join("")}` : ""}
+      </div>
+
+      <div class="panel span-12">
+        <div class="section-head"><h3 style="margin:0">Environment variables in ~/.bashrc</h3><div class="spacer"></div><button class="btn small" data-act="addenv">${ICON.plus}Add variable</button></div>
+        ${s.env?.length ? `<table class="t"><thead><tr><th>Name</th><th>Value</th><th class="num">Line</th><th></th></tr></thead><tbody>
+        ${s.env.map((e) => `<tr class="env-row"><td class="mono"><b>${esc(e.name)}</b></td>
+          <td class="val mono">${isSecret(e.name) ? `<span class="secret" data-reveal="${esc(e.value)}" title="Click to reveal">••••••••</span>` : esc(e.value)}</td>
+          <td class="num faint">${e.line}</td>
+          <td class="actions"><button class="btn small" data-editenv="${esc(e.name)}">${ICON.edit}Edit</button> <button class="btn small danger" data-delenv="${esc(e.name)}">${ICON.trash}</button></td></tr>`).join("")}</tbody></table>`
+        : `<div class="empty">No exported variables found in ~/.bashrc.</div>`}
+      </div>
+
+      ${cmds.commands.length ? `<div class="panel span-12"><h3>Recent changes</h3><table class="t"><tbody>
+        ${cmds.commands.map((c) => `<tr><td class="faint" style="white-space:nowrap">${fmtTime(c.created, true)}</td><td>${describeCmd(c)}</td><td class="cmd-status">${cmdStatus(c)}</td><td class="faint">${esc(c.result || "")}</td></tr>`).join("")}
+      </tbody></table></div>` : ""}
+    </div>`;
+
+  rangeControl($('[data-range="sys"]', el), state.sysHours, (h) => { state.sysHours = h; state.open.forEach(renderDetail); });
+  lineChart($('[data-chart="cpumem"]', el), { start: hist.start, end: hist.end, gap,
+    series: [{ name: "CPU", color: css("--series-1"), points: pts("cpu") }, { name: "Memory", color: css("--series-2"), points: pts("mem") }] });
+  lineChart($('[data-chart="fd"]', el), { start: hist.start, end: hist.end, gap, height: 120, series: [{ name: "Open files", color: css("--series-1"), points: pts("fd_pct") }] });
+  lineChart($('[data-chart="io"]', el), { start: hist.start, end: hist.end, gap, height: 120, series: [{ name: "Disk util", color: css("--series-1"), points: pts("io_util") }] });
+  lineChart($('[data-chart="arc"]', el), { start: hist.start, end: hist.end, gap, height: 120,
+    series: [hasArc ? { name: "ARC hit rate", color: css("--series-1"), points: pts("arc_hit") } : { name: "I/O wait", color: css("--series-1"), points: pts("iowait") }] });
+  availChart($('[data-chart="avail"]', el), avail, { names: false });
+
+  $$("[data-reveal]", el).forEach((x) => x.addEventListener("click", () => { x.textContent = x.dataset.reveal; x.classList.remove("secret"); }));
+  $$("[data-editenv]", el).forEach((b) => b.addEventListener("click", () => envDialog([id], s.env.find((e) => e.name === b.dataset.editenv))));
+  $$("[data-delenv]", el).forEach((b) => b.addEventListener("click", async () => {
+    if (await confirmDialog(`Delete ${b.dataset.delenv}?`, `The <span class="mono">export ${esc(b.dataset.delenv)}=…</span> line is removed from ~/.bashrc on ${esc(s.name)}. A backup is kept as ~/.bashrc.syshealth.bak.`, "Delete"))
+      envSubmit({ systems: [id], action: "delete", name: b.dataset.delenv });
+  }));
+  $('[data-act="addenv"]', el).addEventListener("click", () => envDialog([id], null));
+  $('[data-act="rename"]', el).addEventListener("click", () => renameDialog(s));
+  $('[data-act="forget"]', el).addEventListener("click", async () => {
+    if (await confirmDialog(`Remove ${s.name}?`, "This deletes its history from the dashboard. If its client is still running, it shows up again with the next heartbeat.", "Remove")) {
+      await api("DELETE", `/api/systems/${id}`); state.open.delete(id); refresh();
+    }
+  });
+  $$("[data-rmconn]", el).forEach((b) => b.addEventListener("click", () => { const [a, c] = b.dataset.rmconn.split("|"); graph.edgeDialog(a, c); }));
+  $("[data-addconn]", el)?.addEventListener("click", () => connectSystems(id, $(`#addTo-${id}`, el).value));
+}
+
+function describeCmd(c) {
+  const p = c.payload || {};
+  switch (c.kind) {
+    case "env_set": return `Set <span class="mono">${esc(p.name)}</span>`;
+    case "env_delete": return `Delete <span class="mono">${esc(p.name)}</span>`;
+    case "env_rename": return `Rename <span class="mono">${esc(p.name)}</span> to <span class="mono">${esc(p.new_name)}</span>`;
+    case "authorized_key_add": return `Authorize key from ${esc(graph.name(p.source))}`;
+    case "authorized_key_remove": return `Remove key of ${esc(graph.name(p.source))}`;
+    default: return esc(c.kind);
+  }
+}
+function cmdStatus(c) {
+  if (c.status === "done") return `<span class="pill up">${ICON.up}Applied</span>`;
+  if (c.status === "failed") return `<span class="pill critical">${ICON.critical}Failed</span>`;
+  return `<span class="pill pending">${ICON.pending}${c.status === "sent" ? "Sent" : "Waiting"}</span>`;
+}
+
+function renameDialog(s) {
+  dlg.open(`<h2>Rename ${esc(s.name)}</h2><div class="body"><label class="field">Display name<input type="text" id="dn" value="${esc(s.display_name || "")}" placeholder="${esc(s.hostname)}"></label>
+    <div class="faint">Leave empty to use the hostname.</div></div>
+    <div class="foot"><button class="btn" data-close>Cancel</button><button class="btn primary" id="dnOk">Save</button></div>`,
+  (root) => $("#dnOk", root).addEventListener("click", async () => {
+    await api("PATCH", `/api/systems/${s.id}`, { display_name: $("#dn", root).value }); dlg.close(); refresh();
+  }));
+}
+
+/** Add / edit a variable on one or many systems. */
+async function envDialog(ids, existing, mode = "set") {
+  // make sure we know each selected system's variables for the preview
+  await Promise.all(ids.filter((i) => !state.details.has(i)).map(async (i) => state.details.set(i, await api("GET", `/api/systems/${i}`))));
+  const names = (i) => state.details.get(i)?.name || i;
+  const envOf = (i) => Object.fromEntries((state.details.get(i)?.env || []).map((e) => [e.name, e.value]));
+  const single = ids.length === 1;
+  const del = mode === "delete";
+  const title = del ? `Delete a variable on ${ids.length} system${ids.length > 1 ? "s" : ""}`
+    : existing ? `Edit ${existing.name}` : single ? `Add a variable to ${names(ids[0])}` : `Set a variable on ${ids.length} systems`;
+  dlg.open(`<h2>${esc(title)}</h2>
+    <div class="muted">${del ? "Systems that don't have it are left alone." : single ? "Written as an <span class=\"mono\">export</span> line in ~/.bashrc." : "Updated where it already exists, added at the end of ~/.bashrc where it doesn't."}</div>
+    <div class="body">
+      <label class="field">Name<input type="text" id="envName" class="mono" value="${esc(existing?.name || "")}" placeholder="MY_VARIABLE" autocomplete="off" spellcheck="false"></label>
+      ${del ? "" : `<label class="field">Value<input type="text" id="envVal" class="mono" value="${esc(existing?.value || "")}" autocomplete="off" spellcheck="false"></label>
+      <div class="faint" style="font-size:12px">Written in double quotes, so <span class="mono">$HOME</span> and <span class="mono">$PATH</span> still expand. New shells pick it up; running processes keep their old environment.</div>`}
+      ${single && !existing && !del ? "" : `<div class="preview" id="envPreview"></div>`}
+    </div>
+    <div class="foot"><button class="btn" data-close>Cancel</button><button class="btn ${del ? "danger solid" : "primary"}" id="envOk">${del ? "Delete" : existing ? "Save" : single ? "Add" : "Apply"}</button></div>`,
+  (root) => {
+    const nameIn = $("#envName", root), valIn = $("#envVal", root), prev = $("#envPreview", root);
+    const update = () => {
+      if (!prev) return;
+      const n = nameIn.value.trim();
+      if (!n) { prev.innerHTML = `<span class="faint">Enter a name to see what changes.</span>`; return; }
+      prev.innerHTML = ids.map((i) => {
+        const env = envOf(i);
+        let what;
+        if (del) what = n in env ? "<b>delete</b>" : `<span class="faint">not set, skip</span>`;
+        else if (existing && n !== existing.name) what = n in env ? "<b>rename, replaces existing</b>" : "<b>rename</b>";
+        else what = n in env ? (env[n] === valIn.value ? `<span class="faint">unchanged</span>` : "<b>update</b>") : "<b>add</b>";
+        return `<div class="r"><span>${esc(names(i))}</span><span>${what}</span></div>`;
+      }).join("");
+    };
+    nameIn.addEventListener("input", update); valIn?.addEventListener("input", update); update();
+    const submit = () => {
+      const n = nameIn.value.trim();
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(n)) { toast("Names use letters, digits and _ and can't start with a digit.", "error"); return; }
+      if (del) envSubmit({ systems: ids, action: "delete", name: n });
+      else if (existing && n !== existing.name) envSubmit({ systems: ids, action: "rename", name: existing.name, new_name: n, value: valIn.value });
+      else envSubmit({ systems: ids, action: "set", name: n, value: valIn.value });
+      dlg.close();
+    };
+    $("#envOk", root).addEventListener("click", submit);
+    root.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") submit(); });
+  });
+}
+async function envSubmit(body) {
+  try {
+    const r = await api("POST", "/api/env", body);
+    const counts = {};
+    r.results.forEach((x) => { counts[x.result] = (counts[x.result] || 0) + 1; });
+    const parts = Object.entries(counts).map(([k, v]) => `${k} on ${v}`);
+    toast(`${body.name}: ${parts.join(", ")}. Applies within seconds on systems that are up.`);
+  } catch (e) { toast(e.message, "error"); }
+  setTimeout(refresh, 1500);
+  refresh();
+}
+
+// ================================================================ routing
+function switchView(v) {
+  state.view = v;
+  $$("#tabs button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.view === v)));
+  placeLens($("#tabs"));
+  $$(".view").forEach((el) => el.classList.toggle("active", el.id === `view-${v}`));
+  history.replaceState(null, "", `#${v}`);
+  requestAnimationFrame(() => $$(".segmented").forEach(placeLens));
+  refresh(true);
+}
+
+let refreshing = false;
+async function refresh(full = false) {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const [sys, cfg] = await Promise.all([api("GET", "/api/systems"), full || !state.cfgLoaded ? api("GET", "/api/config") : null]);
+    if (cfg) { state.config = cfg; state.cfgLoaded = true; }
+    state.systems = sys.systems; state.now = sys.now; state.lastOk = Date.now();
+    if (state.view !== "dashboard" || !state.graph || full) await graph.load().catch(() => {});
+    if (dlg.isOpen && !full) return;
+    if (state.view === "dashboard") { renderDashboard(); if (full || Date.now() - (state.lastAvail || 0) > 15000) { state.lastAvail = Date.now(); renderDashAvail(); } }
+    if (state.view === "systems") renderSystems();
+    if (state.view === "connections") graph.draw();
+    $("#liveDot").classList.remove("stale"); $("#liveText").textContent = "Live";
+  } catch (e) {
+    $("#liveDot").classList.add("stale"); $("#liveText").textContent = "Server unreachable";
+  } finally { refreshing = false; }
+}
+
+function init() {
+  setupSegmented($("#tabs"), (b) => switchView(b.dataset.view));
+  graph.init();
+  $("#sysFilter").addEventListener("input", renderSystems);
+  $("#selAll").addEventListener("change", (e) => {
+    state.selected = e.target.checked ? new Set(state.systems.map((s) => s.id)) : new Set();
+    renderSystems();
+  });
+  $("#bulkSet").addEventListener("click", () => envDialog([...state.selected], null, "set"));
+  $("#bulkDel").addEventListener("click", () => envDialog([...state.selected], null, "delete"));
+  addEventListener("resize", () => { $$(".segmented").forEach(placeLens); });
+  const v = location.hash.slice(1);
+  switchView(["dashboard", "connections", "systems"].includes(v) ? v : "dashboard");
+  setInterval(() => refresh(false), 5000);
+}
+init();

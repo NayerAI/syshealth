@@ -1,0 +1,92 @@
+# SysHealth
+
+A management dashboard for agent VMs: live health, availability history,
+an SSH connection graph you can edit by dragging, and `~/.bashrc` variable
+editing across many systems at once.
+
+```
+┌────────────── agent VM ──────────────┐        ┌───────── server (docker) ─────────┐
+│ syshealth-client (systemd, at boot)  │ HTTPS  │ Caddy (basic auth) → syshealth    │
+│  • heartbeat every 15 s ─────────────┼───────►│   FastAPI + SQLite in /data       │
+│  • long-polls for changes ◄──────────┼────────┤   web UI at /                     │
+│  • edits ~/.bashrc, authorized_keys  │        └───────────────────────────────────┘
+└──────────────────────────────────────┘
+```
+
+* **Dashboard**: systems up/down, alerts, CPU/memory/disk per system, and an
+  availability timeline (24 h / 7 d / 30 d).
+* **Connections**: a directed graph. `A → B` means one of A's public keys is in
+  B's `authorized_keys`. Drag from A to B to add A's key to B (a dialog asks
+  which key if A has several). Click a line to remove one or both directions.
+  Switch to *Arrange* (or hold Shift) to move systems; the layout is saved.
+* **Systems**: one collapsed row per system. Open it for usage, history charts,
+  open files per process vs. their limits, disk I/O, process I/O, ZFS pools and
+  ARC, filesystems, SSH connections, and the exported variables in `~/.bashrc`
+  with add / edit / rename / delete. Tick several systems (or all) to set or
+  delete a variable everywhere at once: it is updated where it exists and
+  added where it doesn't.
+* **Down detection**: a system without a heartbeat for 60 s is shown as Down.
+
+### What the heartbeat measures for the two known problems
+
+| Problem | Measured as | Same as |
+|---|---|---|
+| Too many open files | open fds per process vs. its soft/hard `RLIMIT_NOFILE`, alert at 80% / 95% | `ls /proc/<pid>/fd \| wc -l`, `/proc/<pid>/limits` |
+| Disk contention | per-device MB/s, IOPS, `%util`, `await`, alert at 90% util | `iostat -x 1` |
+| | per-process read/write rates | `iotop -o` |
+| | ZFS pool ops and bandwidth, health | `zpool iostat -v 1` |
+| | ARC hit rate (overall and demand), ARC size, alert below 80% | `arcstat 1` |
+
+Run the client as root (`sudo … install`) to see other users' processes;
+otherwise only the managed user's own processes are visible.
+
+## Server
+
+```bash
+cp app.env.example app.env     # set SYSHEALTH_API to a long random string
+docker compose up -d --build
+```
+
+Everything persistent is in `./data` (`data/syshealth.db`, SQLite). The
+container listens on port 8000 on the `caddy_net` network. Example Caddyfile:
+
+```
+syshealth.example.com {
+    basic_auth {
+        felix <bcrypt hash from `caddy hash-password`>
+    }
+    reverse_proxy syshealth:8000
+}
+```
+
+The server has no login of its own and relies on Caddy for the dashboard. The
+client endpoints (`/api/agent/*`) additionally require the `SYSHEALTH_API` key.
+
+Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
+`SYSHEALTH_DOWN_AFTER` (seconds without heartbeat until Down, 60),
+`SYSHEALTH_RETENTION_DAYS` (30).
+
+## Client
+
+See [client/README.md](client/README.md). In short, on each agent:
+
+```bash
+# in ~/.bashrc
+export SYSHEALTH_URL="https://syshealth.example.com"
+export SYSHEALTH_API="same value as in app.env"
+export SYSHEALTH_USER="…"        # Caddy basic auth
+export SYSHEALTH_PASSWORD="…"
+
+uv tool install syshealth-client
+sudo "$(which syshealth-client)" install
+```
+
+Publish a new version with `cd client && uv build && uv publish`.
+
+## Development
+
+```bash
+pip install -r server/requirements.txt
+cd server && SYSHEALTH_DATA_DIR=../data SYSHEALTH_API=dev uvicorn syshealth_server.app:app --reload
+cd client && uv run --with pytest pytest
+```
