@@ -26,27 +26,36 @@ export SYSHEALTH_USER="caddy basic auth user"
 export SYSHEALTH_PASSWORD="caddy basic auth password"
 ```
 
-## Install
+## Install (no sudo needed)
 
 ```bash
 uv tool install syshealth-client        # or: pipx install syshealth-client
-
-# Recommended: a system service. Runs as root so it can read every process's
-# open files and I/O, and manages the bashrc/ssh files of the user who ran sudo.
-sudo "$(which syshealth-client)" install
-
-# Without root: a user service (needs `loginctl enable-linger` to start at boot,
-# which install tries to turn on). Only your own processes are visible.
 syshealth-client install
 ```
 
-`install` accepts `--url https://…` to write `SYSHEALTH_URL` into the bashrc,
-and `--user NAME` to manage a different user than the one running sudo.
+`install` works without root and picks what the machine allows:
+
+1. a systemd **user** service, if `systemctl --user` works and lingering is on
+   (it tries `loginctl enable-linger` for you, which many systems allow
+   without sudo), so it starts at boot and restarts on crashes;
+2. otherwise **cron**: an `@reboot` entry starts it at boot, and a per-minute
+   watchdog entry restarts it if it dies. The client holds a lock file, so the
+   watchdog never starts a second copy.
+
+Force one with `--method systemd` or `--method cron`. With cron, logs go to
+`~/.config/syshealth/client.log` (rotated at 5 MB).
+
+Without root the client sees open files and I/O of your own processes only,
+which covers the jobs you run yourself. If you ever do have root,
+`sudo "$(which syshealth-client)" install` installs a system service that
+sees every process.
+
+`install` also accepts `--url https://…` to write `SYSHEALTH_URL` into the bashrc.
 
 Other commands:
 
 ```bash
-syshealth-client status      # systemctl status of the service
+syshealth-client status      # running? how is it installed? last log lines
 syshealth-client show        # print the heartbeat this machine would send
 syshealth-client run -v      # run in the foreground
 syshealth-client uninstall

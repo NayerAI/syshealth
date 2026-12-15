@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import fcntl
 import json
 import logging
 import os
@@ -295,9 +296,45 @@ def _read_or_empty(p: Path) -> str:
         return ""
 
 
-def setup_logging(verbose: bool) -> None:
-    logging.basicConfig(
-        level=logging.DEBUG if verbose else logging.INFO,
-        format="%(asctime)s %(levelname)s %(message)s",
-        stream=sys.stderr,
-    )
+def acquire_lock(target: Target, wait: bool):
+    """Single-instance lock. Returns the open lock file, or None if taken and not waiting."""
+    f = open(state_dir(target) / "agent.lock", "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        f.close()
+        return None
+    f.seek(0)
+    f.truncate()
+    f.write(str(os.getpid()))
+    f.flush()
+    return f
+
+
+def running_pid(target: Target) -> int | None:
+    p = state_dir(target) / "agent.lock"
+    if not p.exists():
+        return None
+    with open(p, "a+") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.seek(0)
+            txt = f.read().strip()
+            return int(txt) if txt.isdigit() else -1
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return None
+
+
+def setup_logging(verbose: bool, log_file: str | None = None) -> None:
+    from logging.handlers import RotatingFileHandler
+
+    handler: logging.Handler
+    if log_file:
+        handler = RotatingFileHandler(log_file, maxBytes=5 << 20, backupCount=2)
+    else:
+        handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root = logging.getLogger()
+    root.handlers[:] = [handler]
+    root.setLevel(logging.DEBUG if verbose else logging.INFO)

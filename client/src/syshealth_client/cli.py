@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from . import __version__, bashrc
-from .agent import Agent, Config, Target, setup_logging, write_atomic
+from .agent import Agent, Config, Target, acquire_lock, running_pid, setup_logging, state_dir, write_atomic
 
 SERVICE = "syshealth-client"
 
@@ -41,10 +41,56 @@ def _run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, check=check)
 
 
+CRON_TAG = "# syshealth-client"
+
+
+def _ok(cmd: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def _python_cmd(*extra: str) -> list[str]:
+    return [sys.executable, "-m", "syshealth_client", *extra]
+
+
+def _user_systemd_available() -> bool:
+    return bool(shutil.which("systemctl")) and _ok(["systemctl", "--user", "show-environment"]).returncode == 0
+
+
+def _linger_enabled(user: str) -> bool:
+    if not shutil.which("loginctl"):
+        return False
+    return _ok(["loginctl", "show-user", user, "-p", "Linger", "--value"]).stdout.strip() == "yes"
+
+
+def _crontab_lines() -> list[str]:
+    r = _ok(["crontab", "-l"])
+    return r.stdout.splitlines() if r.returncode == 0 else []
+
+
+def _write_crontab(lines: list[str]) -> None:
+    text = "\n".join(lines).strip("\n")
+    subprocess.run(["crontab", "-"], input=(text + "\n") if text else "", text=True, check=True)
+
+
+def _install_cron(target: Target) -> None:
+    log_file = state_dir(target) / "client.log"
+    cmd = " ".join(shlex.quote(c) for c in _python_cmd("run", "--single", "--log-file", str(log_file)))
+    lines = [ln for ln in _crontab_lines() if CRON_TAG not in ln]
+    # @reboot starts it at boot; the per-minute entry restarts it if it ever dies
+    # (it exits immediately while another instance is running).
+    lines += [f"@reboot {cmd} {CRON_TAG}", f"* * * * * {cmd} {CRON_TAG}"]
+    _write_crontab(lines)
+    print(f"Added @reboot and per-minute watchdog entries to your crontab. Logs: {log_file}")
+
+
+def _start_background(target: Target) -> None:
+    log_file = state_dir(target) / "client.log"
+    subprocess.Popen(_python_cmd("run", "--single", "--log-file", str(log_file)),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
 def cmd_install(args: argparse.Namespace) -> int:
-    if not shutil.which("systemctl"):
-        print("systemd is required for the boot service (systemctl not found).", file=sys.stderr)
-        return 1
     root = os.geteuid() == 0
     user = args.user or (os.environ.get("SUDO_USER") if root else None)
     target = Target.resolve(user)
@@ -57,9 +103,12 @@ def cmd_install(args: argparse.Namespace) -> int:
     if missing:
         print(f"Warning: {', '.join(missing)} not exported in {target.bashrc}; "
               "the client will keep retrying until they are.", file=sys.stderr)
-    exec_start = " ".join(shlex.quote(c) for c in
-                          [sys.executable, "-m", "syshealth_client", "run", "--user", target.name])
-    if root:
+    exec_start = " ".join(shlex.quote(c) for c in _python_cmd("run", "--user", target.name))
+
+    if root and args.method in ("auto", "systemd"):
+        if not shutil.which("systemctl"):
+            print("systemctl not found.", file=sys.stderr)
+            return 1
         unit_path = Path(f"/etc/systemd/system/{SERVICE}.service")
         unit_path.write_text(_unit(exec_start, system=True))
         _run(["systemctl", "daemon-reload"])
@@ -67,44 +116,92 @@ def cmd_install(args: argparse.Namespace) -> int:
         _run(["systemctl", "restart", SERVICE])
         print(f"\nInstalled system service {SERVICE} (runs as root, manages user {target.name}).")
         print(f"Logs: journalctl -u {SERVICE} -f")
-    else:
+        return 0
+
+    # ---- no root: a user service if systemd allows it, cron otherwise
+    use_systemd = args.method in ("auto", "systemd") and _user_systemd_available()
+    if args.method == "systemd" and not use_systemd:
+        print("systemd user services are not available here; use --method cron.", file=sys.stderr)
+        return 1
+    boot_ok = False
+    if use_systemd:
         unit_dir = target.home / ".config" / "systemd" / "user"
         unit_dir.mkdir(parents=True, exist_ok=True)
         (unit_dir / f"{SERVICE}.service").write_text(_unit(exec_start, system=False))
         _run(["systemctl", "--user", "daemon-reload"])
         _run(["systemctl", "--user", "enable", "--now", SERVICE])
         _run(["systemctl", "--user", "restart", SERVICE])
-        linger = _run(["loginctl", "enable-linger", target.name], check=False)
-        print(f"\nInstalled user service {SERVICE} for {target.name}.")
-        if linger.returncode != 0:
-            print(f"Could not enable lingering. Run `sudo loginctl enable-linger {target.name}` "
-                  "so the service starts at boot without a login.")
-        print("Tip: install with sudo instead to also see other users' open files and I/O.")
-        print(f"Logs: journalctl --user -u {SERVICE} -f")
+        if not _linger_enabled(target.name):
+            _ok(["loginctl", "enable-linger", target.name])  # often allowed for yourself
+        boot_ok = _linger_enabled(target.name)
+        print(f"Installed user service {SERVICE}. Logs: journalctl --user -u {SERVICE} -f")
+        if not boot_ok:
+            print("Lingering is off, so systemd would only start it after you log in. "
+                  "Adding a cron fallback so it also starts at boot.")
+    if not boot_ok:
+        if not shutil.which("crontab"):
+            print("crontab not found, so nothing can start the client at boot without root.", file=sys.stderr)
+            if not use_systemd:
+                _start_background(target)
+                print("Started it in the background for now.")
+            return 1
+        _install_cron(target)
+        if not use_systemd:
+            _start_background(target)
+            print("Started it in the background.")
+    print("\nOnly your own processes' open files and I/O are visible without root.")
     return 0
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
-    if os.geteuid() == 0:
+    if os.geteuid() == 0 and Path(f"/etc/systemd/system/{SERVICE}.service").exists():
         _run(["systemctl", "disable", "--now", SERVICE], check=False)
         Path(f"/etc/systemd/system/{SERVICE}.service").unlink(missing_ok=True)
         _run(["systemctl", "daemon-reload"], check=False)
-    else:
-        _run(["systemctl", "--user", "disable", "--now", SERVICE], check=False)
-        (Path.home() / ".config/systemd/user" / f"{SERVICE}.service").unlink(missing_ok=True)
-        _run(["systemctl", "--user", "daemon-reload"], check=False)
+    unit = Path.home() / ".config/systemd/user" / f"{SERVICE}.service"
+    if unit.exists():
+        _ok(["systemctl", "--user", "disable", "--now", SERVICE])
+        unit.unlink(missing_ok=True)
+        _ok(["systemctl", "--user", "daemon-reload"])
+        print("Removed the user service.")
+    if shutil.which("crontab"):
+        lines = _crontab_lines()
+        kept = [ln for ln in lines if CRON_TAG not in ln]
+        if len(kept) != len(lines):
+            _write_crontab(kept)
+            print("Removed the crontab entries.")
+    pid = running_pid(Target.resolve(None))
+    if pid and pid > 0:
+        os.kill(pid, signal.SIGTERM)
+        print(f"Stopped the running client (pid {pid}).")
     print("Uninstalled.")
     return 0
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    scope = [] if os.geteuid() == 0 else ["--user"]
-    return subprocess.run(["systemctl", *scope, "status", SERVICE]).returncode
+    target = Target.resolve(args.user)
+    pid = running_pid(target)
+    print(f"Client: {'running, pid ' + str(pid) if pid else 'not running'}")
+    if Path(f"/etc/systemd/system/{SERVICE}.service").exists():
+        print("Installed as: system service")
+    if (target.home / ".config/systemd/user" / f"{SERVICE}.service").exists():
+        print(f"Installed as: user service (linger {'on' if _linger_enabled(target.name) else 'off'})")
+    if shutil.which("crontab") and any(CRON_TAG in ln for ln in _crontab_lines()):
+        print("Installed as: crontab (@reboot + per-minute watchdog)")
+    log_file = state_dir(target) / "client.log"
+    if log_file.exists():
+        print(f"\nLast log lines ({log_file}):")
+        print("\n".join(log_file.read_text(errors="replace").splitlines()[-10:]))
+    return 0 if pid else 3
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    setup_logging(args.verbose)
-    agent = Agent(Target.resolve(args.user), server=args.url, interval=args.interval)
+    setup_logging(args.verbose, args.log_file)
+    target = Target.resolve(args.user)
+    lock = acquire_lock(target, wait=not args.single)
+    if lock is None:
+        return 0  # another instance is already running
+    agent = Agent(target, server=args.url, interval=args.interval)
     signal.signal(signal.SIGTERM, lambda *_: agent.stop())
     try:
         agent.run()
@@ -137,16 +234,22 @@ def main(argv: list[str] | None = None) -> int:
     common(p)
     p.add_argument("--interval", type=float, default=15, help="seconds between heartbeats")
     p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--single", action="store_true", help="exit right away if another instance is running")
+    p.add_argument("--log-file", help="log to this file (rotated at 5 MB) instead of stderr")
     p.set_defaults(func=cmd_run)
 
-    p = sub.add_parser("install", help="install and start a systemd service that starts at boot")
+    p = sub.add_parser("install", help="install so the client starts at boot and restarts if it dies")
     common(p)
+    p.add_argument("--method", choices=["auto", "systemd", "cron"], default="auto",
+                   help="auto: system service as root; otherwise a user service, with a cron "
+                        "fallback when lingering is off (default)")
     p.set_defaults(func=cmd_install)
 
     p = sub.add_parser("uninstall", help="stop and remove the service")
     p.set_defaults(func=cmd_uninstall)
 
-    p = sub.add_parser("status", help="show the service status")
+    p = sub.add_parser("status", help="show whether the client is running and how it is installed")
+    p.add_argument("--user")
     p.set_defaults(func=cmd_status)
 
     p = sub.add_parser("show", help="print the heartbeat this machine would send")

@@ -718,7 +718,7 @@ async function renderDetail(id) {
           <td class="num">${fmtNum(p.fds)}</td><td class="num">${p.soft < 0 ? "unlimited" : fmtNum(p.soft)}</td><td class="num">${p.hard < 0 ? "unlimited" : fmtNum(p.hard)}</td>
           <td class="num">${fmtPct(p.percent, 1)}<span class="bar ${level(p.percent, 80, 95)}"><span style="width:${Math.min(100, p.percent)}%"></span></span></td></tr>`).join("")}
         </tbody></table>` : `<div class="empty">No process data.</div>`}
-        ${files.permission_denied ? `<div class="faint" style="margin-top:6px;font-size:12px">${files.permission_denied} processes of other users can't be read. Install the client with sudo to include them.</div>` : ""}
+        ${files.permission_denied ? `<div class="faint" style="margin-top:6px;font-size:12px">${files.permission_denied} processes belong to other users and can't be read without root. Your own processes are all included.</div>` : ""}
       </div></div>
 
       <div class="panel span-6"><h3>Disk I/O (like iostat -x)</h3><div class="tbl-scroll">

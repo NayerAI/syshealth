@@ -6,7 +6,7 @@ editing across many systems at once.
 
 ```
 ┌────────────── agent VM ──────────────┐        ┌───────── server (docker) ─────────┐
-│ syshealth-client (systemd, at boot)  │ HTTPS  │ Caddy (basic auth) → syshealth    │
+│ syshealth-client (starts at boot)    │ HTTPS  │ Caddy (basic auth) → syshealth    │
 │  • heartbeat every 15 s ─────────────┼───────►│   FastAPI + SQLite in /data       │
 │  • long-polls for changes ◄──────────┼────────┤   web UI at /                     │
 │  • edits ~/.bashrc, authorized_keys  │        └───────────────────────────────────┘
@@ -37,8 +37,9 @@ editing across many systems at once.
 | | ZFS pool ops and bandwidth, health | `zpool iostat -v 1` |
 | | ARC hit rate (overall and demand), ARC size, alert below 80% | `arcstat 1` |
 
-Run the client as root (`sudo … install`) to see other users' processes;
-otherwise only the managed user's own processes are visible.
+The client needs no root. Without it, open files and I/O are measured for the
+user's own processes (which includes jobs like dataset.py and wrap.py that
+the user runs).
 
 ## Server
 
@@ -78,7 +79,7 @@ export SYSHEALTH_USER="…"        # Caddy basic auth
 export SYSHEALTH_PASSWORD="…"
 
 uv tool install syshealth-client
-sudo "$(which syshealth-client)" install
+syshealth-client install     # no sudo: user service, or cron @reboot + watchdog
 ```
 
 Publish a new version with `cd client && uv build && uv publish`.
