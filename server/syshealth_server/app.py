@@ -702,21 +702,24 @@ def _fetch(url: str) -> str:
         return r.read().decode()
 
 
-def latest_client() -> dict:
-    """Newest client on PyPI or GitHub main (cached 30 min, failures 5 min)."""
+def latest_client(force: bool = False) -> dict:
+    """Newest client on PyPI or GitHub main (cached 5 min; 30 s when the Systems tab asks)."""
     pinned_v, pinned_spec = os.environ.get("SYSHEALTH_CLIENT_VERSION"), os.environ.get("SYSHEALTH_CLIENT_SPEC")
     if pinned_v:  # pin clients to a version (and optionally a pip/uv spec)
         return {"version": pinned_v, "source": "pinned", "spec": pinned_spec or f"syshealth-client=={pinned_v}"}
     with _latest_lock:
-        if time.time() - _latest["at"] < (1800 if _latest.get("version") else 300):
+        # PyPI's CDN can serve a stale answer for minutes after a release, so ask
+        # with a cache-busting query and don't trust an answer for long
+        age = time.time() - _latest["at"]
+        if age < (30 if force else 300):
             return {k: v for k, v in _latest.items() if k != "at"}
         found = []
         try:
-            found.append((json.loads(_fetch(PYPI_JSON))["info"]["version"], "pypi"))
+            found.append((json.loads(_fetch(f"{PYPI_JSON}?t={int(time.time())}"))["info"]["version"], "pypi"))
         except Exception:
             pass
         try:
-            m = re.search(r'__version__\s*=\s*"([^"]+)"', _fetch(GITHUB_INIT))
+            m = re.search(r'__version__\s*=\s*"([^"]+)"', _fetch(f"{GITHUB_INIT}?t={int(time.time())}"))
             if m:
                 found.append((m.group(1), "github"))
         except Exception:
@@ -733,8 +736,8 @@ def latest_client() -> dict:
 
 
 @app.get("/api/clients")
-def clients_info(sid: str = Depends(current_session)):
-    info = latest_client()
+def clients_info(refresh: bool = False, sid: str = Depends(current_session)):
+    info = latest_client(force=refresh)
     return {"latest": info.get("version"), "source": info.get("source"),
             "self_update_since": ".".join(map(str, SELF_UPDATE_SINCE))}
 

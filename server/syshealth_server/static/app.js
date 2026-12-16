@@ -1668,7 +1668,7 @@ async function refresh(full = false) {
     if (cfg) { state.config = cfg; state.cfgLoaded = true; }
     if (full || Date.now() - (state.clientsAt || 0) > 600000) {
       state.clientsAt = Date.now();
-      api("GET", "/api/clients").then((c) => { state.clients = c; renderUpdateButton(); }).catch(() => {});
+      api("GET", `/api/clients${state.view === "systems" ? "?refresh=1" : ""}`).then((c) => { state.clients = c; renderUpdateButton(); }).catch(() => {});
     }
     state.systems = sys.systems; state.now = sys.now; state.lastOk = Date.now();
     if (state.view !== "dashboard" || !state.graph || full) await graph.load().catch(() => {});
