@@ -53,6 +53,24 @@ CREATE TABLE IF NOT EXISTS sessions (
     name TEXT NOT NULL,
     created REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ftst_runs (      -- ftst progress reports (FTST_API = session key)
+    session_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    info TEXT NOT NULL,
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    exited INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (session_id, id)
+);
+CREATE INDEX IF NOT EXISTS ftst_runs_seen ON ftst_runs(last_seen);
+CREATE TABLE IF NOT EXISTS ftst_bars (
+    session_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    updated REAL NOT NULL,
+    PRIMARY KEY (session_id, run_id, id)
+);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -99,9 +117,14 @@ class DB:
         self.x("INSERT INTO settings(key, value) VALUES(?, ?) "
                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value)))
 
-    def prune(self, retention_days: float) -> None:
+    def prune(self, retention_days: float, ftst_retention_days: float = 7) -> None:
         cutoff = time.time() - retention_days * 86400
         with self.tx():
+            if ftst_retention_days > 0:
+                old = time.time() - ftst_retention_days * 86400
+                self.conn.execute("DELETE FROM ftst_bars WHERE (session_id, run_id) IN "
+                                  "(SELECT session_id, id FROM ftst_runs WHERE last_seen < ?)", (old,))
+                self.conn.execute("DELETE FROM ftst_runs WHERE last_seen < ?", (old,))
             self.conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
             self.conn.execute("DELETE FROM uptime WHERE end < ?", (cutoff,))
             self.conn.execute("DELETE FROM commands WHERE updated < ? AND status IN ('done','failed')",

@@ -35,16 +35,18 @@ editing across many systems at once.
   clients* in the Systems tab (all, or only the ticked systems) or the button
   on a system's page makes the clients upgrade themselves and restart.
   Clients older than 0.1.2 need the install command re-run once.
-* **Progress**: live [ftst](https://github.com/NayerAI/ftst) progress bars
-  (the drop-in tqdm replacement) from all systems, with the systems listed
-  below them. Click a system to see only its bars. Systems are split into
-  those with FTST support (`FTST_HOST`, `FTST_USER`, `FTST_PASSWORD` and
-  `FTST_API` exported in `~/.bashrc`, with `FTST_API` being the session's
-  FTST key) and those without. *Set FTST variables…* writes all four to every
-  system (or only to the ones missing them). ftst keeps its own dashboard
-  keys: each session remembers one, adopted from what the systems already
-  use, pasted in the dialog, or created there. The dashboard polls ftst every
-  2 s only while the tab is open and visible.
+* **Progress**: SysHealth is also the server for
+  [ftst](https://github.com/NayerAI/ftst), the drop-in tqdm replacement. It
+  answers the same API as `ftst serve` (`POST /api/report` etc.), so plain
+  ftst clients report here with `FTST_HOST` = this server, `FTST_USER` /
+  `FTST_PASSWORD` = the Caddy login and `FTST_API` = the session's SysHealth
+  API key. The tab shows the live bars with the systems below them; click a
+  system to see only its bars. Systems are split into those with FTST support
+  (all four variables exported in `~/.bashrc`, pointing here with this
+  session's key) and those without. *Set FTST variables…* writes all four to
+  every system, or only to the ones missing them. The tab polls every 2 s
+  only while it is open and visible. Runs not heard from for
+  `SYSHEALTH_FTST_RETENTION_DAYS` (7) are deleted.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems
@@ -82,11 +84,6 @@ syshealth.wsbrg.com {
 
 Caddy's basic auth guards the whole site. Behind it, every API call needs a
 session's API key (`X-SysHealth-Key`); clients send it from `SYSHEALTH_API`.
-
-The Progress tab talks to the [ftst-service](https://github.com/NayerAI/ftst-service)
-container directly over `caddy_net` at `http://ftst:8000` (no basic auth on
-that internal hop). Set `SYSHEALTH_FTST_URL` in `app.env` if yours is
-elsewhere.
 
 Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 `SYSHEALTH_DOWN_AFTER` (seconds without heartbeat until Down, 60),
