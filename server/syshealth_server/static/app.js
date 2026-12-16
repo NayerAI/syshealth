@@ -976,8 +976,8 @@ async function envSubmit(body) {
 }
 
 // ================================================================ progress
-// The session's ftst dashboard (github.com/NayerAI/ftst), fetched through the
-// server with the ftst key it remembers for this session. Polled every 2 s only while this tab is shown
+// ftst progress bars (github.com/NayerAI/ftst). SysHealth itself is the ftst
+// server: clients report here with FTST_API = the session key. Polled every 2 s only while this tab is shown
 // and the browser tab is visible; nothing animates between polls.
 const FTST_POLL_MS = 2000;
 const ftst = {
@@ -1065,40 +1065,36 @@ function runHTML(run, now, sysName) {
 
 function ftstSupportPill(f) {
   if (f.ok) return `<span class="pill up">${ICON.up}FTST ready</span>`;
-  if (f.key_ok === false && !f.missing.length) return `<span class="pill warning">${ICON.warning}Other FTST key</span>`;
+  if (!f.missing.length && f.host_ok === false) return `<span class="pill warning">${ICON.warning}Other FTST server</span>`;
+  if (!f.missing.length && f.key_ok === false) return `<span class="pill warning">${ICON.warning}Other FTST key</span>`;
   return `<span class="pill down">${ICON.down}No FTST</span>`;
 }
 function ftstSupportDetail(f) {
-  if (f.ok) return `reports to <span class="mono">${esc(f.host)}</span>`;
+  if (f.ok) return `reports here`;
   const parts = [];
   if (f.missing.length) parts.push(`missing ${f.missing.map((m) => `<span class="mono">${m}</span>`).join(", ")}`);
-  if (f.key_ok === false) parts.push(`<span class="mono">FTST_API</span> is another FTST dashboard's key`);
+  if (f.host_ok === false) parts.push(`reports to <span class="mono">${esc(f.host)}</span>, not here`);
+  if (f.key_ok === false) parts.push(`<span class="mono">FTST_API</span> is not this session's key`);
   return parts.join("; ");
 }
 
 function renderProgress() {
   const d = ftst.data;
   if (!d) { setHTML($("#ftstRuns"), `<div class="empty">Loading…</div>`); return; }
-  const now = (d.ftst_now || d.now) + (Date.now() - ftst.fetchedAt) / 1000;
+  const now = d.now + (Date.now() - ftst.fetchedAt) / 1000;
   const sysById = new Map(d.systems.map((s) => [s.id, s]));
   if (ftst.selected && !sysById.has(ftst.selected)) ftst.selected = null;
   const sel = ftst.selected ? sysById.get(ftst.selected) : null;
 
   // toolbar
   const ready = d.systems.filter((s) => s.ftst.ok).length;
-  setHTML($("#ftstStatus"), d.ok
-    ? `<span class="pill up" title="${esc(d.url)}${d.version ? " · ftst " + esc(d.version) : ""}">${ICON.up}FTST connected</span>`
-    : `<span class="pill critical" title="${esc(d.error || "")}">${ICON.critical}FTST unreachable</span>`);
   $("#ftstSupport").textContent = d.systems.length ? `${ready} of ${d.systems.length} systems have FTST support` : "";
   $("#ftstTitle").textContent = sel ? `Progress on ${sel.name}` : "Progress";
   $("#ftstShowAll").hidden = !sel;
 
   // runs
   const root = $("#ftstRuns");
-  if (!d.ok) {
-    ftst.runEls.clear();
-    setHTML(root, `<div class="empty">${esc(d.error || "FTST is unreachable.")}</div>`);
-  } else {
+  {
     let runs = d.runs;
     if (sel) runs = runs.filter((r) => r.system_id === sel.id);
     const shown = ftst.filter === "active" ? runs.filter(isActiveRun) : runs;
@@ -1107,7 +1103,6 @@ function renderProgress() {
       const why = runs.length ? "Nothing running right now. Switch to All to see finished runs."
         : sel ? (sel.ftst.ok ? `No progress bars from ${esc(sel.name)} yet. Use <span class="mono">from ftst import tqdm</span> in your code.`
           : `${esc(sel.name)} has no FTST support yet: ${ftstSupportDetail(sel.ftst)}.`)
-        : d.no_key ? `No FTST dashboard for this session yet. Use “Set FTST variables…” to pick an FTST API key or create a new dashboard.`
         : `No progress bars yet. Set the FTST variables on your systems and use <span class="mono">from ftst import tqdm</span> instead of tqdm.`;
       setHTML(root, `<div class="empty">${why}</div>`);
     } else {
@@ -1158,7 +1153,7 @@ async function pollProgress() {
     } finally { ftst.busy = false; }
   }
   if (state.view === "progress" && !document.hidden) {
-    const delay = ftst.failures ? Math.min(30000, FTST_POLL_MS * 2 ** ftst.failures) : ftst.data?.ok === false ? 15000 : FTST_POLL_MS;
+    const delay = ftst.failures ? Math.min(30000, FTST_POLL_MS * 2 ** ftst.failures) : FTST_POLL_MS;
     ftst.timer = setTimeout(pollProgress, delay);
   }
 }
@@ -1175,18 +1170,16 @@ function propagateDialog() {
   const def = d.defaults || {};
   const all = d.systems, without = all.filter((s) => !s.ftst.ok);
   let target = without.length && without.length < all.length ? "missing" : "all";
-  const host0 = def.host || (location.hostname.startsWith("syshealth.") ? `https://ftst.${location.hostname.slice(10)}` : "");
   dlg.open(`<h2>Set FTST variables</h2>
-    <div class="muted">Writes <span class="mono">FTST_HOST</span>, <span class="mono">FTST_USER</span>, <span class="mono">FTST_PASSWORD</span> and <span class="mono">FTST_API</span> as exports into ~/.bashrc. This tab shows the FTST dashboard of that API key.</div>
+    <div class="muted">Writes <span class="mono">FTST_HOST</span>, <span class="mono">FTST_USER</span>, <span class="mono">FTST_PASSWORD</span> and <span class="mono">FTST_API</span> as exports into ~/.bashrc. They point ftst at this server with this session's API key, so the bars show up here.</div>
     <div class="body">
-      <label class="field">FTST host<input type="text" id="fHost" class="mono" value="${esc(host0)}" placeholder="https://ftst.example.com" autocomplete="off" spellcheck="false"></label>
+      <label class="field">FTST host<input type="text" id="fHost" class="mono" value="${esc(location.origin)}" placeholder="${esc(location.origin)}" autocomplete="off" spellcheck="false"></label>
       <div class="row" style="align-items:end">
         <label class="field" style="flex:1">User<input type="text" id="fUser" class="mono" value="${esc(def.user || "")}" autocomplete="off" spellcheck="false"></label>
         <label class="field" style="flex:1">Password<input type="password" id="fPass" class="mono" value="${esc(def.password || "")}" autocomplete="new-password"></label>
         <button class="btn small" type="button" id="fShow" style="margin-bottom:4px">Show</button>
       </div>
-      <div class="faint" style="font-size:12px">User and password are the basic auth login Caddy checks in front of the FTST service.${def.host ? " Prefilled from the systems that have them." : ""}</div>
-      <label class="field">FTST API key<input type="text" id="fKey" class="mono" value="${esc(d.api_key || "")}" placeholder="Leave empty to create a new FTST dashboard" autocomplete="off" spellcheck="false"></label>
+      <div class="faint" style="font-size:12px">User and password are the Caddy basic auth login of this server${def.user ? ", prefilled from the systems' SYSHEALTH_USER / SYSHEALTH_PASSWORD" : ""}.</div>
       <div class="segmented" id="fTarget"><span class="lens"></span>
         <button data-t="all" aria-selected="${target === "all"}">All ${all.length} systems</button>
         <button data-t="missing" aria-selected="${target === "missing"}" ${without.length ? "" : "disabled"}>Only the ${without.length} without FTST</button>
@@ -1198,7 +1191,7 @@ function propagateDialog() {
     const list = () => (target === "all" ? all : without);
     const update = () => {
       const l = list();
-      $("#fPreview", root).innerHTML = l.length ? l.map((s) => `<div class="r"><span>${esc(s.name)}</span><span>${s.ftst.ok ? "<b>update</b>" : s.ftst.missing.length === 4 ? "<b>add</b>" : "<b>complete</b>"}${s.status === "down" ? ` <span class="faint">when it's back up</span>` : ""}</span></div>`).join("")
+      $("#fPreview", root).innerHTML = l.length ? l.map((s) => `<div class="r"><span>${esc(s.name)}</span><span>${s.ftst.missing.length === 4 ? "<b>add</b>" : s.ftst.missing.length ? "<b>complete</b>" : "<b>update</b>"}${s.status === "down" ? ` <span class="faint">when it's back up</span>` : ""}</span></div>`).join("")
         : `<span class="faint">No systems.</span>`;
       $("#fOk", root).textContent = `Apply to ${l.length} system${l.length === 1 ? "" : "s"}`;
       $("#fOk", root).disabled = !l.length;
@@ -1211,11 +1204,10 @@ function propagateDialog() {
     update();
     const submit = async () => {
       const host = $("#fHost", root).value.trim(), user = $("#fUser", root).value.trim(), password = $("#fPass", root).value;
-      const api_key = $("#fKey", root).value.trim();
       if (!host || !user || !password) { toast("Host, user and password are all needed.", "error"); return; }
       dlg.close();
       try {
-        const r = await api("POST", "/api/ftst/propagate", { systems: list().map((s) => s.id), host, user, password, api_key });
+        const r = await api("POST", "/api/ftst/propagate", { systems: list().map((s) => s.id), host, user, password });
         const changed = r.results.filter((x) => x.changed.length).length;
         toast(changed ? `FTST variables set on ${changed} system${changed === 1 ? "" : "s"}. Applies within seconds on systems that are up; new shells pick them up.`
           : "All selected systems already had these values.");
