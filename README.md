@@ -39,11 +39,12 @@ editing across many systems at once.
   (the drop-in tqdm replacement) from all systems, with the systems listed
   below them. Click a system to see only its bars. Systems are split into
   those with FTST support (`FTST_HOST`, `FTST_USER`, `FTST_PASSWORD` and
-  `FTST_API` exported in `~/.bashrc`, with `FTST_API` being this session's key)
-  and those without. *Set FTST variables…* writes all four to every system
-  (or only to the ones missing them). ftst uses the session's SysHealth API
-  key as its dashboard key, so there is no second key to manage. The
-  dashboard polls ftst every 2 s only while the tab is open and visible.
+  `FTST_API` exported in `~/.bashrc`, with `FTST_API` being the session's
+  FTST key) and those without. *Set FTST variables…* writes all four to every
+  system (or only to the ones missing them). ftst keeps its own dashboard
+  keys: each session remembers one, adopted from what the systems already
+  use, pasted in the dialog, or created there. The dashboard polls ftst every
+  2 s only while the tab is open and visible.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems
@@ -85,7 +86,7 @@ session's API key (`X-SysHealth-Key`); clients send it from `SYSHEALTH_API`.
 The Progress tab talks to the [ftst-service](https://github.com/NayerAI/ftst-service)
 container directly over `caddy_net` at `http://ftst:8000` (no basic auth on
 that internal hop). Set `SYSHEALTH_FTST_URL` in `app.env` if yours is
-elsewhere. ftst must be recent enough to accept a caller-chosen dashboard key.
+elsewhere.
 
 Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 `SYSHEALTH_DOWN_AFTER` (seconds without heartbeat until Down, 60),

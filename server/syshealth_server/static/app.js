@@ -977,7 +977,7 @@ async function envSubmit(body) {
 
 // ================================================================ progress
 // The session's ftst dashboard (github.com/NayerAI/ftst), fetched through the
-// server with the session key. Polled every 2 s only while this tab is shown
+// server with the ftst key it remembers for this session. Polled every 2 s only while this tab is shown
 // and the browser tab is visible; nothing animates between polls.
 const FTST_POLL_MS = 2000;
 const ftst = {
@@ -1072,7 +1072,7 @@ function ftstSupportDetail(f) {
   if (f.ok) return `reports to <span class="mono">${esc(f.host)}</span>`;
   const parts = [];
   if (f.missing.length) parts.push(`missing ${f.missing.map((m) => `<span class="mono">${m}</span>`).join(", ")}`);
-  if (f.key_ok === false) parts.push(`<span class="mono">FTST_API</span> is not this session's key`);
+  if (f.key_ok === false) parts.push(`<span class="mono">FTST_API</span> is another FTST dashboard's key`);
   return parts.join("; ");
 }
 
@@ -1107,6 +1107,7 @@ function renderProgress() {
       const why = runs.length ? "Nothing running right now. Switch to All to see finished runs."
         : sel ? (sel.ftst.ok ? `No progress bars from ${esc(sel.name)} yet. Use <span class="mono">from ftst import tqdm</span> in your code.`
           : `${esc(sel.name)} has no FTST support yet: ${ftstSupportDetail(sel.ftst)}.`)
+        : d.no_key ? `No FTST dashboard for this session yet. Use “Set FTST variables…” to pick an FTST API key or create a new dashboard.`
         : `No progress bars yet. Set the FTST variables on your systems and use <span class="mono">from ftst import tqdm</span> instead of tqdm.`;
       setHTML(root, `<div class="empty">${why}</div>`);
     } else {
@@ -1176,7 +1177,7 @@ function propagateDialog() {
   let target = without.length && without.length < all.length ? "missing" : "all";
   const host0 = def.host || (location.hostname.startsWith("syshealth.") ? `https://ftst.${location.hostname.slice(10)}` : "");
   dlg.open(`<h2>Set FTST variables</h2>
-    <div class="muted">Writes <span class="mono">FTST_HOST</span>, <span class="mono">FTST_USER</span>, <span class="mono">FTST_PASSWORD</span> and <span class="mono">FTST_API</span> as exports into ~/.bashrc. <span class="mono">FTST_API</span> is this session's API key, so progress bars show up here.</div>
+    <div class="muted">Writes <span class="mono">FTST_HOST</span>, <span class="mono">FTST_USER</span>, <span class="mono">FTST_PASSWORD</span> and <span class="mono">FTST_API</span> as exports into ~/.bashrc. This tab shows the FTST dashboard of that API key.</div>
     <div class="body">
       <label class="field">FTST host<input type="text" id="fHost" class="mono" value="${esc(host0)}" placeholder="https://ftst.example.com" autocomplete="off" spellcheck="false"></label>
       <div class="row" style="align-items:end">
@@ -1185,6 +1186,7 @@ function propagateDialog() {
         <button class="btn small" type="button" id="fShow" style="margin-bottom:4px">Show</button>
       </div>
       <div class="faint" style="font-size:12px">User and password are the basic auth login Caddy checks in front of the FTST service.${def.host ? " Prefilled from the systems that have them." : ""}</div>
+      <label class="field">FTST API key<input type="text" id="fKey" class="mono" value="${esc(d.api_key || "")}" placeholder="Leave empty to create a new FTST dashboard" autocomplete="off" spellcheck="false"></label>
       <div class="segmented" id="fTarget"><span class="lens"></span>
         <button data-t="all" aria-selected="${target === "all"}">All ${all.length} systems</button>
         <button data-t="missing" aria-selected="${target === "missing"}" ${without.length ? "" : "disabled"}>Only the ${without.length} without FTST</button>
@@ -1209,10 +1211,11 @@ function propagateDialog() {
     update();
     const submit = async () => {
       const host = $("#fHost", root).value.trim(), user = $("#fUser", root).value.trim(), password = $("#fPass", root).value;
+      const api_key = $("#fKey", root).value.trim();
       if (!host || !user || !password) { toast("Host, user and password are all needed.", "error"); return; }
       dlg.close();
       try {
-        const r = await api("POST", "/api/ftst/propagate", { systems: list().map((s) => s.id), host, user, password });
+        const r = await api("POST", "/api/ftst/propagate", { systems: list().map((s) => s.id), host, user, password, api_key });
         const changed = r.results.filter((x) => x.changed.length).length;
         toast(changed ? `FTST variables set on ${changed} system${changed === 1 ? "" : "s"}. Applies within seconds on systems that are up; new shells pick them up.`
           : "All selected systems already had these values.");
