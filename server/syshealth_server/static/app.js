@@ -975,6 +975,281 @@ async function envSubmit(body) {
   refresh();
 }
 
+// ================================================================ progress
+// The session's ftst dashboard (github.com/NayerAI/ftst), fetched through the
+// server with the session key. Polled every 2 s only while this tab is shown
+// and the browser tab is visible; nothing animates between polls.
+const FTST_POLL_MS = 2000;
+const ftst = {
+  data: null, fetchedAt: 0, timer: null, busy: false, failures: 0,
+  selected: null,
+  filter: localStorage.getItem("syshealth.ftstFilter") || "active",
+  runEls: new Map(),
+};
+const isActiveRun = (r) => r.status === "running" || r.status === "idle";
+
+function ftstNum(x, scale, divisor) {
+  if (x == null || !isFinite(x)) return "?";
+  if (scale) {
+    const units = ["", "k", "M", "G", "T", "P", "E", "Z"]; divisor = divisor || 1000;
+    for (const u of units) {
+      if (Math.abs(x) < 999.5) return (Math.abs(x) < 9.995 ? x.toFixed(2) : Math.abs(x) < 99.95 ? x.toFixed(1) : x.toFixed(0)) + u;
+      x /= divisor;
+    }
+    return x.toFixed(1) + "Y";
+  }
+  return Number.isInteger(x) ? x.toLocaleString() : (Math.round(x * 100) / 100).toLocaleString();
+}
+function ftstClock(s) {
+  if (s == null || !isFinite(s) || s < 0) return "?";
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  if (h >= 24) return `${Math.floor(h / 24)}d ${h % 24}h`;
+  const mm = String(m).padStart(2, "0"), ss = String(sec).padStart(2, "0");
+  return h ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+function runTitle(run) {
+  if (run.name) return run.name;
+  const parts = (run.argv || "").trim().split(/\s+/);
+  let first = parts[0];
+  if (!first) return "python";
+  if (/(^|\/)python[\d.]*$/.test(first) && parts[1]) first = parts[1] === "-m" && parts[2] ? parts[2] : parts[1];
+  return first.split("/").pop() || run.argv;
+}
+const RUN_PILL = { running: "update", idle: "pending", finished: "up", stopped: "warning", lost: "critical" };
+
+function barHTML(bar, run, now) {
+  const total = bar.total, n = bar.n || 0;
+  const known = total != null && total > 0;
+  const frac = known ? Math.max(0, Math.min(1, n / total)) : null;
+  const live = !bar.closed && isActiveRun(run);
+  const done = bar.closed && (!known || n >= total);
+  const cls = `pbar${live ? " live" : ""}${done ? " done" : ""}${!live && !done ? " halted" : ""}${known ? "" : " indeterminate"}${bar.position > 0 ? " child" : ""}`;
+  const unit = bar.unit || "it", scale = bar.unit_scale, div = bar.unit_divisor;
+  let elapsed = bar.elapsed || 0;
+  if (live && bar.updated) elapsed += Math.max(0, now - bar.updated);
+  const meta = [`<b>${ftstNum(n, scale, div)}${known ? " / " + ftstNum(total, scale, div) : ""}${scale ? "" : " "}${esc(unit)}</b>`];
+  const rate = bar.rate;
+  if (rate != null && isFinite(rate) && rate > 0) {
+    meta.push(rate >= 1 ? `${ftstNum(rate, true, div).replace(/\.00(?=\D|$)/, "")}${scale ? "" : " "}${esc(unit)}/s` : `${ftstNum(1 / rate, false)} s/${esc(unit)}`);
+  }
+  meta.push(`elapsed <b>${ftstClock(elapsed)}</b>`);
+  if (live && known && rate > 0) meta.push(`eta <b>${ftstClock((total - n) / rate)}</b>`);
+  const chips = (bar.postfix || "").split(/,\s*/).filter(Boolean).map((p) => {
+    const eq = p.indexOf("=");
+    return `<span class="chip" title="${esc(p)}">${eq > 0 ? `${esc(p.slice(0, eq))} <b>${esc(p.slice(eq + 1))}</b>` : esc(p)}</span>`;
+  }).join("");
+  return `<div class="${cls}">
+    <div class="pbar-top"><span class="desc" title="${esc(bar.desc || "")}">${esc(bar.desc || (bar.position > 0 ? "sub-task" : "progress"))}</span>
+      <span class="pct">${known ? (frac * 100).toFixed(frac < 0.1 ? 1 : 0) + "%" : live ? "…" : ""}</span></div>
+    <div class="bar"><span style="width:${known ? (frac * 100).toFixed(2) : 100}%"></span></div>
+    <div class="pbar-meta">${meta.map((m) => `<span>${m}</span>`).join("")}</div>
+    ${chips ? `<div class="chips">${chips}</div>` : ""}
+  </div>`;
+}
+
+function runHTML(run, now, sysName) {
+  let bars = run.bars.filter((b) => !(b.closed && b.leave === false));
+  if (!bars.length && run.bars.length) bars = run.bars.slice(-1);
+  const hidden = run.bars.length - bars.length;
+  const started = run.started || run.first_seen;
+  return `<div class="run-head">
+      <div class="run-title"><b title="${esc(run.argv || "")}">${esc(runTitle(run))}</b>
+        <small>${esc(sysName || run.host)} · pid <span class="mono">${esc(run.pid ?? "?")}</span> · started ${started ? agoCoarse(started) : "?"}${run.status === "lost" ? ` · last seen ${agoCoarse(run.last_seen)}` : ""}</small></div>
+      <span class="pill ${RUN_PILL[run.status] || ""}">${esc(run.status)}</span>
+      ${run.status === "running" ? "" : `<button class="btn icon small" data-del-run="${esc(run.id)}" title="Remove this run" aria-label="Remove this run">${ICON.trash}</button>`}
+    </div>
+    <div class="pbars">${bars.map((b) => barHTML(b, run, now)).join("")}</div>
+    ${hidden > 0 ? `<div class="faint" style="font-size:12px;margin-top:6px">+ ${hidden} finished temporary bar${hidden === 1 ? "" : "s"}</div>` : ""}`;
+}
+
+function ftstSupportPill(f) {
+  if (f.ok) return `<span class="pill up">${ICON.up}FTST ready</span>`;
+  if (f.key_ok === false && !f.missing.length) return `<span class="pill warning">${ICON.warning}Other FTST key</span>`;
+  return `<span class="pill down">${ICON.down}No FTST</span>`;
+}
+function ftstSupportDetail(f) {
+  if (f.ok) return `reports to <span class="mono">${esc(f.host)}</span>`;
+  const parts = [];
+  if (f.missing.length) parts.push(`missing ${f.missing.map((m) => `<span class="mono">${m}</span>`).join(", ")}`);
+  if (f.key_ok === false) parts.push(`<span class="mono">FTST_API</span> is not this session's key`);
+  return parts.join("; ");
+}
+
+function renderProgress() {
+  const d = ftst.data;
+  if (!d) { setHTML($("#ftstRuns"), `<div class="empty">Loading…</div>`); return; }
+  const now = (d.ftst_now || d.now) + (Date.now() - ftst.fetchedAt) / 1000;
+  const sysById = new Map(d.systems.map((s) => [s.id, s]));
+  if (ftst.selected && !sysById.has(ftst.selected)) ftst.selected = null;
+  const sel = ftst.selected ? sysById.get(ftst.selected) : null;
+
+  // toolbar
+  const ready = d.systems.filter((s) => s.ftst.ok).length;
+  setHTML($("#ftstStatus"), d.ok
+    ? `<span class="pill up" title="${esc(d.url)}${d.version ? " · ftst " + esc(d.version) : ""}">${ICON.up}FTST connected</span>`
+    : `<span class="pill critical" title="${esc(d.error || "")}">${ICON.critical}FTST unreachable</span>`);
+  $("#ftstSupport").textContent = d.systems.length ? `${ready} of ${d.systems.length} systems have FTST support` : "";
+  $("#ftstTitle").textContent = sel ? `Progress on ${sel.name}` : "Progress";
+  $("#ftstShowAll").hidden = !sel;
+
+  // runs
+  const root = $("#ftstRuns");
+  if (!d.ok) {
+    ftst.runEls.clear();
+    setHTML(root, `<div class="empty">${esc(d.error || "FTST is unreachable.")}</div>`);
+  } else {
+    let runs = d.runs;
+    if (sel) runs = runs.filter((r) => r.system_id === sel.id);
+    const shown = ftst.filter === "active" ? runs.filter(isActiveRun) : runs;
+    if (!shown.length) {
+      ftst.runEls.clear();
+      const why = runs.length ? "Nothing running right now. Switch to All to see finished runs."
+        : sel ? (sel.ftst.ok ? `No progress bars from ${esc(sel.name)} yet. Use <span class="mono">from ftst import tqdm</span> in your code.`
+          : `${esc(sel.name)} has no FTST support yet: ${ftstSupportDetail(sel.ftst)}.`)
+        : `No progress bars yet. Set the FTST variables on your systems and use <span class="mono">from ftst import tqdm</span> instead of tqdm.`;
+      setHTML(root, `<div class="empty">${why}</div>`);
+    } else {
+      if (root.__html) { root.innerHTML = ""; root.__html = null; }
+      const ids = new Set(shown.map((r) => r.id));
+      for (const [id, el] of ftst.runEls) if (!ids.has(id)) { el.remove(); ftst.runEls.delete(id); }
+      shown.forEach((run, i) => {
+        let el = ftst.runEls.get(run.id);
+        if (!el) { el = document.createElement("div"); el.className = "run"; ftst.runEls.set(run.id, el); }
+        setHTML(el, runHTML(run, now, sysById.get(run.system_id)?.name));
+        if (root.children[i] !== el) root.insertBefore(el, root.children[i] || null);
+      });
+    }
+  }
+
+  // systems, split by FTST support
+  const card = (s) => {
+    const runs = (d.runs || []).filter((r) => r.system_id === s.id);
+    const active = runs.filter(isActiveRun);
+    const bars = active.flatMap((r) => r.bars.filter((b) => !b.closed && b.total > 0));
+    const avg = bars.length ? bars.reduce((a, b) => a + Math.min(1, b.n / b.total), 0) / bars.length * 100 : null;
+    return `<div class="glass sys-card ftst-card ${s.status}${s.id === ftst.selected ? " selected" : ""}" data-id="${s.id}">
+      <div class="head"><span class="name" title="${esc(s.hostname)}">${esc(s.name)}</span><div class="spacer"></div>${ftstSupportPill(s.ftst)}</div>
+      <div class="faint" style="font-size:12px;min-height:16px">${ftstSupportDetail(s.ftst)}</div>
+      ${avg != null ? meter("Avg", avg, 101, 101) : ""}
+      <div class="meta"><span>${active.length ? `${active.length} run${active.length === 1 ? "" : "s"} active` : runs.length ? `${runs.length} finished run${runs.length === 1 ? "" : "s"}` : "no runs"}</span>${statusPill(s.status)}</div>
+    </div>`;
+  };
+  const yes = d.systems.filter((s) => s.ftst.ok), no = d.systems.filter((s) => !s.ftst.ok);
+  const group = (title, list, hint) => list.length ? `<div class="section-head" style="margin: 22px 4px 12px"><h2>${title}</h2><span class="muted">${list.length}</span>${hint ? `<span class="faint" style="font-size:12.5px">${hint}</span>` : ""}</div>
+    <div class="sys-cards">${list.map(card).join("")}</div>` : "";
+  setHTML($("#ftstSystems"), d.systems.length
+    ? group("Systems without FTST support", no, "Use “Set FTST variables…” to configure them.") + group("Systems with FTST support", yes, "Click a system to see its progress bars.")
+    : `<div class="glass card empty" style="margin-top:16px">No systems have reported yet.</div>`);
+}
+
+async function pollProgress() {
+  clearTimeout(ftst.timer); ftst.timer = null;
+  if (state.view !== "progress" || document.hidden || !session.key) return;
+  if (!ftst.busy) {
+    ftst.busy = true;
+    try {
+      ftst.data = await api("GET", "/api/ftst");
+      ftst.fetchedAt = Date.now(); ftst.failures = 0;
+      if (!dlg.isOpen) renderProgress();
+    } catch (e) {
+      ftst.failures++;
+    } finally { ftst.busy = false; }
+  }
+  if (state.view === "progress" && !document.hidden) {
+    const delay = ftst.failures ? Math.min(30000, FTST_POLL_MS * 2 ** ftst.failures) : ftst.data?.ok === false ? 15000 : FTST_POLL_MS;
+    ftst.timer = setTimeout(pollProgress, delay);
+  }
+}
+
+function selectFtstSystem(id) {
+  ftst.selected = ftst.selected === id ? null : id;
+  renderProgress();
+  if (ftst.selected) $("#view-progress").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function propagateDialog() {
+  const d = ftst.data;
+  if (!d) return;
+  const def = d.defaults || {};
+  const all = d.systems, without = all.filter((s) => !s.ftst.ok);
+  let target = without.length && without.length < all.length ? "missing" : "all";
+  const host0 = def.host || (location.hostname.startsWith("syshealth.") ? `https://ftst.${location.hostname.slice(10)}` : "");
+  dlg.open(`<h2>Set FTST variables</h2>
+    <div class="muted">Writes <span class="mono">FTST_HOST</span>, <span class="mono">FTST_USER</span>, <span class="mono">FTST_PASSWORD</span> and <span class="mono">FTST_API</span> as exports into ~/.bashrc. <span class="mono">FTST_API</span> is this session's API key, so progress bars show up here.</div>
+    <div class="body">
+      <label class="field">FTST host<input type="text" id="fHost" class="mono" value="${esc(host0)}" placeholder="https://ftst.example.com" autocomplete="off" spellcheck="false"></label>
+      <div class="row" style="align-items:end">
+        <label class="field" style="flex:1">User<input type="text" id="fUser" class="mono" value="${esc(def.user || "")}" autocomplete="off" spellcheck="false"></label>
+        <label class="field" style="flex:1">Password<input type="password" id="fPass" class="mono" value="${esc(def.password || "")}" autocomplete="new-password"></label>
+        <button class="btn small" type="button" id="fShow" style="margin-bottom:4px">Show</button>
+      </div>
+      <div class="faint" style="font-size:12px">User and password are the basic auth login Caddy checks in front of the FTST service.${def.host ? " Prefilled from the systems that have them." : ""}</div>
+      <div class="segmented" id="fTarget"><span class="lens"></span>
+        <button data-t="all" aria-selected="${target === "all"}">All ${all.length} systems</button>
+        <button data-t="missing" aria-selected="${target === "missing"}" ${without.length ? "" : "disabled"}>Only the ${without.length} without FTST</button>
+      </div>
+      <div class="preview" id="fPreview"></div>
+    </div>
+    <div class="foot"><button class="btn" data-close>Cancel</button><button class="btn primary" id="fOk">Apply</button></div>`,
+  (root) => {
+    const list = () => (target === "all" ? all : without);
+    const update = () => {
+      const l = list();
+      $("#fPreview", root).innerHTML = l.length ? l.map((s) => `<div class="r"><span>${esc(s.name)}</span><span>${s.ftst.ok ? "<b>update</b>" : s.ftst.missing.length === 4 ? "<b>add</b>" : "<b>complete</b>"}${s.status === "down" ? ` <span class="faint">when it's back up</span>` : ""}</span></div>`).join("")
+        : `<span class="faint">No systems.</span>`;
+      $("#fOk", root).textContent = `Apply to ${l.length} system${l.length === 1 ? "" : "s"}`;
+      $("#fOk", root).disabled = !l.length;
+    };
+    setupSegmented($("#fTarget", root), (b) => { target = b.dataset.t; update(); });
+    $("#fShow", root).addEventListener("click", (e) => {
+      const p = $("#fPass", root); const show = p.type === "password";
+      p.type = show ? "text" : "password"; e.target.textContent = show ? "Hide" : "Show";
+    });
+    update();
+    const submit = async () => {
+      const host = $("#fHost", root).value.trim(), user = $("#fUser", root).value.trim(), password = $("#fPass", root).value;
+      if (!host || !user || !password) { toast("Host, user and password are all needed.", "error"); return; }
+      dlg.close();
+      try {
+        const r = await api("POST", "/api/ftst/propagate", { systems: list().map((s) => s.id), host, user, password });
+        const changed = r.results.filter((x) => x.changed.length).length;
+        toast(changed ? `FTST variables set on ${changed} system${changed === 1 ? "" : "s"}. Applies within seconds on systems that are up; new shells pick them up.`
+          : "All selected systems already had these values.");
+      } catch (e) { toast(e.message, "error"); }
+      setTimeout(pollProgress, 1500); setTimeout(pollProgress, 6000); setTimeout(pollProgress, 20000);
+    };
+    $("#fOk", root).addEventListener("click", submit);
+    root.addEventListener("keydown", (e) => { if (e.key === "Enter" && e.target.tagName === "INPUT") submit(); });
+  });
+}
+
+function initProgress() {
+  setupSegmented($("#ftstFilter"), (b) => {
+    ftst.filter = b.dataset.f; localStorage.setItem("syshealth.ftstFilter", ftst.filter); renderProgress();
+  });
+  $$("#ftstFilter button").forEach((b) => b.setAttribute("aria-selected", String(b.dataset.f === ftst.filter)));
+  $("#ftstShowAll").addEventListener("click", () => selectFtstSystem(null));
+  $("#ftstPropagate").addEventListener("click", propagateDialog);
+  $("#ftstClear").addEventListener("click", async () => {
+    try {
+      const r = await api("DELETE", "/api/ftst/runs");
+      toast(r.deleted ? `Removed ${r.deleted} run${r.deleted === 1 ? "" : "s"}.` : "Nothing to clear.");
+    } catch (e) { toast(e.message, "error"); }
+    pollProgress();
+  });
+  $("#ftstSystems").addEventListener("click", (e) => {
+    const c = e.target.closest(".ftst-card");
+    if (c) selectFtstSystem(c.dataset.id);
+  });
+  $("#ftstRuns").addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-del-run]");
+    if (!b) return;
+    try { await api("DELETE", `/api/ftst/runs/${encodeURIComponent(b.dataset.delRun)}`); } catch (err) { toast(err.message, "error"); }
+    pollProgress();
+  });
+}
+
 // ================================================================ routing
 function switchView(v) {
   state.view = v;
@@ -984,6 +1259,7 @@ function switchView(v) {
   history.replaceState(null, "", `#${v}`);
   requestAnimationFrame(() => $$(".segmented").forEach(placeLens));
   refresh(true);
+  if (v === "progress") { renderProgress(); pollProgress(); }
 }
 
 let refreshing = false;
@@ -1020,6 +1296,7 @@ function showWelcome(msg) {
   if (msg) toast(msg, "error");
 }
 function resetState() {
+  Object.assign(ftst, { data: null, selected: null }); ftst.runEls.clear(); $("#ftstRuns").innerHTML = ""; $("#ftstRuns").__html = null;
   Object.assign(state, { systems: [], graph: null, open: new Set(), selected: new Set(), details: new Map() });
   Object.assign(graph, { nodes: [], edges: [], pending: [], pos: {}, _sig: null, _loadedOnce: false });
   $("#sysList").innerHTML = "";
@@ -1032,7 +1309,7 @@ async function enter() {
   $("#welcome").hidden = true;
   $("#sessionName").textContent = session.info.name;
   const v = location.hash.slice(1);
-  switchView(["dashboard", "connections", "systems"].includes(v) ? v : "dashboard");
+  switchView(["dashboard", "connections", "systems", "progress"].includes(v) ? v : "dashboard");
 }
 function signOut(msg) {
   session.key = ""; session.info = null;
@@ -1109,11 +1386,12 @@ function init() {
   // Nothing runs while the tab is in the background.
   document.addEventListener("visibilitychange", () => {
     document.body.classList.toggle("tab-hidden", document.hidden);
-    if (!document.hidden) refresh(true);
+    if (!document.hidden) { refresh(true); pollProgress(); }
   });
   $("#sessionBtn").addEventListener("click", sessionDialog);
   setupSegmented($("#tabs"), (b) => switchView(b.dataset.view));
   graph.init();
+  initProgress();
   $("#sysFilter").addEventListener("input", renderSystems);
   $("#selAll").addEventListener("change", (e) => {
     state.selected = e.target.checked ? new Set(state.systems.map((s) => s.id)) : new Set();

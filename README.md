@@ -35,6 +35,15 @@ editing across many systems at once.
   clients* in the Systems tab (all, or only the ticked systems) or the button
   on a system's page makes the clients upgrade themselves and restart.
   Clients older than 0.1.2 need the install command re-run once.
+* **Progress**: live [ftst](https://github.com/NayerAI/ftst) progress bars
+  (the drop-in tqdm replacement) from all systems, with the systems listed
+  below them. Click a system to see only its bars. Systems are split into
+  those with FTST support (`FTST_HOST`, `FTST_USER`, `FTST_PASSWORD` and
+  `FTST_API` exported in `~/.bashrc`, with `FTST_API` being this session's key)
+  and those without. *Set FTST variables…* writes all four to every system
+  (or only to the ones missing them). ftst uses the session's SysHealth API
+  key as its dashboard key, so there is no second key to manage. The
+  dashboard polls ftst every 2 s only while the tab is open and visible.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems
@@ -72,6 +81,11 @@ syshealth.wsbrg.com {
 
 Caddy's basic auth guards the whole site. Behind it, every API call needs a
 session's API key (`X-SysHealth-Key`); clients send it from `SYSHEALTH_API`.
+
+The Progress tab talks to the [ftst-service](https://github.com/NayerAI/ftst-service)
+container directly over `caddy_net` at `http://ftst:8000` (no basic auth on
+that internal hop). Set `SYSHEALTH_FTST_URL` in `app.env` if yours is
+elsewhere. ftst must be recent enough to accept a caller-chosen dashboard key.
 
 Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 `SYSHEALTH_DOWN_AFTER` (seconds without heartbeat until Down, 60),

@@ -21,6 +21,7 @@
       <button role="tab" data-view="dashboard" aria-selected="true">Dashboard</button>
       <button role="tab" data-view="connections" aria-selected="false">Connections</button>
       <button role="tab" data-view="systems" aria-selected="false">Systems</button>
+      <button role="tab" data-view="progress" aria-selected="false">Progress</button>
     </nav>
     <div class="top-right">
       <button class="btn small session-btn" id="sessionBtn" title="Session, API key and install command"><span class="live-dot" id="liveDot"></span><span id="sessionName">Session</span></button>
@@ -114,6 +115,31 @@
         <input type="search" id="sysFilter" placeholder="Filter systems">
       </div>
       <div class="sys-list" id="sysList"></div>
+    </section>
+
+    <!-- ======================================================== Progress -->
+    <section class="view" id="view-progress">
+      <div class="glass sys-toolbar">
+        <span id="ftstStatus"></span>
+        <span class="muted" id="ftstSupport"></span>
+        <div class="spacer"></div>
+        <button class="btn small" id="ftstClear">Clear finished</button>
+        <button class="btn small primary" id="ftstPropagate">Set FTST variables…</button>
+      </div>
+      <div class="glass card">
+        <div class="section-head">
+          <h2 id="ftstTitle">Progress</h2>
+          <button class="btn small" id="ftstShowAll" hidden>Show all systems</button>
+          <div class="spacer"></div>
+          <div class="segmented range" id="ftstFilter">
+            <span class="lens"></span>
+            <button data-f="active" aria-selected="true">Active</button>
+            <button data-f="all" aria-selected="false">All</button>
+          </div>
+        </div>
+        <div class="runs" id="ftstRuns"></div>
+      </div>
+      <div id="ftstSystems"></div>
     </section>
   </main>
 

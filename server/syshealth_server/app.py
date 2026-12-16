@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import re
 import threading
+import urllib.error
 import urllib.request
 import secrets
 import uuid
@@ -760,6 +761,189 @@ def update_clients(body: UpdateIn, sid: str = Depends(current_session)):
             res = "queued"
         results.append({"id": r["id"], "name": _name(r), "version": r["client_version"], "result": res})
     return {"latest": info["version"], "results": results}
+
+
+# ------------------------------------------------------------------ FTST
+# The Progress tab shows the ftst dashboard (github.com/NayerAI/ftst) of this
+# session. The browser never talks to ftst directly: this server calls it over
+# the internal Docker network (no Caddy basic auth there) and uses the session's
+# own API key as the ftst dashboard key, so one key serves both.
+FTST_URL = os.environ.get("SYSHEALTH_FTST_URL", "http://ftst:8000").rstrip("/")
+FTST_VARS = ("FTST_HOST", "FTST_USER", "FTST_PASSWORD", "FTST_API")
+_FTST_SELF_REFS = ("$SYSHEALTH_API", "${SYSHEALTH_API}")
+_ftst_registered: set[str] = set()
+
+
+class FtstError(Exception):
+    pass
+
+
+def _ftst_call(method: str, path: str, key: str, body: Optional[dict] = None) -> tuple[int, Any]:
+    if not FTST_URL:
+        raise FtstError("FTST is not configured (set SYSHEALTH_FTST_URL in app.env)")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(FTST_URL + path, data=data, method=method, headers={
+        "X-FTST-API": key, "Content-Type": "application/json", "User-Agent": "syshealth-server"})
+    try:
+        with urllib.request.urlopen(req, timeout=4) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+    except (OSError, ValueError) as e:
+        reason = getattr(e, "reason", None) or e
+        raise FtstError(f"Can't reach the FTST service at {FTST_URL}: {reason}") from None
+
+
+def _ftst_register(key: str) -> None:
+    """Make sure the ftst server has a dashboard whose key is this session's key."""
+    h = _hash(key)
+    if h in _ftst_registered:
+        return
+    code, data = _ftst_call("POST", "/api/dashboards", key, {"key": key})
+    if code not in (200, 201):
+        raise FtstError(f"FTST refused to register the session key: {data.get('error') or code}")
+    if data.get("key") != key:
+        # ftst before the shared-key change ignores the body and makes a random key
+        raise FtstError("The FTST service is too old to share the SysHealth key; rebuild ftst-service "
+                        "(docker compose build --pull --no-cache && docker compose up -d)")
+    _ftst_registered.add(h)
+
+
+def _ftst_dashboard(key: str) -> dict:
+    code, data = _ftst_call("GET", "/api/dashboard", key)
+    if code == 404:
+        _ftst_registered.discard(_hash(key))
+        _ftst_register(key)
+        code, data = _ftst_call("GET", "/api/dashboard", key)
+    if code != 200:
+        raise FtstError(f"FTST answered {code}: {data.get('error') or ''}".strip())
+    return data
+
+
+def _short_host(h: Optional[str]) -> str:
+    return (h or "").strip().lower().split(".")[0]
+
+
+def ftst_support(env: list, key: str, sys_key_ok: Optional[bool] = None) -> dict:
+    """Which FTST_* variables a system's ~/.bashrc exports, and whether the key is this session's."""
+    vals = {e.get("name"): e.get("value") for e in env or [] if isinstance(e, dict)}
+    missing = [v for v in FTST_VARS if not (vals.get(v) or "").strip()]
+    api = (vals.get("FTST_API") or "").strip()
+    key_ok = None
+    if api:
+        if api == key:
+            key_ok = True
+        elif api in _FTST_SELF_REFS:
+            key_ok = (vals.get("SYSHEALTH_API") or "").strip() == key if vals.get("SYSHEALTH_API") else True
+        else:
+            key_ok = False
+    return {"ok": not missing and key_ok is not False, "missing": missing, "key_ok": key_ok,
+            "host": vals.get("FTST_HOST"), "user": vals.get("FTST_USER")}
+
+
+def _most_common(values: list) -> Optional[str]:
+    values = [v for v in values if v]
+    return max(set(values), key=values.count) if values else None
+
+
+@app.get("/api/ftst")
+def ftst_overview(sid: str = Depends(current_session), x_syshealth_key: str = Header("")):
+    key = x_syshealth_key.strip()
+    now = time.time()
+    rows = db.q("SELECT id, hostname, display_name, last_seen, env FROM systems WHERE session_id=? "
+                "ORDER BY COALESCE(display_name, hostname) COLLATE NOCASE", (sid,))
+    systems, envs = [], []
+    by_host: dict[str, str] = {}
+    for r in rows:
+        env = _loads(r["env"], []) or []
+        vals = {e.get("name"): e.get("value") for e in env if isinstance(e, dict)}
+        envs.append(vals)
+        systems.append({"id": r["id"], "name": _name(r), "hostname": r["hostname"],
+                        "status": _status(r["last_seen"], now), "ftst": ftst_support(env, key)})
+        by_host.setdefault((r["hostname"] or "").lower(), r["id"])
+        by_host.setdefault(_short_host(r["hostname"]), r["id"])
+    unlit = lambda v: v.replace("\\$", "$") if v else v  # noqa: E731  (undo the escaping of ftst_propagate)
+    defaults = {k: unlit(_most_common([v.get(n) for v in envs]))
+                for k, n in (("host", "FTST_HOST"), ("user", "FTST_USER"), ("password", "FTST_PASSWORD"))}
+    out = {"now": now, "url": FTST_URL, "ok": False, "error": None, "runs": [], "systems": systems,
+           "defaults": defaults}
+    try:
+        data = _ftst_dashboard(key)
+    except FtstError as e:
+        out["error"] = str(e)
+        return out
+    for run in data.get("runs") or []:
+        host = (run.get("host") or "").lower()
+        run["system_id"] = by_host.get(host) or by_host.get(_short_host(host))
+    out.update(ok=True, runs=data.get("runs") or [], ftst_now=data.get("now"), version=data.get("version"))
+    return out
+
+
+@app.delete("/api/ftst/runs")
+def ftst_clear_finished(sid: str = Depends(current_session), x_syshealth_key: str = Header("")):
+    try:
+        code, data = _ftst_call("DELETE", "/api/runs?finished=1", x_syshealth_key.strip())
+    except FtstError as e:
+        raise HTTPException(502, str(e))
+    if code != 200:
+        raise HTTPException(code, data.get("error") or "FTST error")
+    return data
+
+
+@app.delete("/api/ftst/runs/{run_id}")
+def ftst_delete_run(run_id: str, sid: str = Depends(current_session), x_syshealth_key: str = Header("")):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+        raise HTTPException(400, "Invalid run id")
+    try:
+        code, data = _ftst_call("DELETE", f"/api/runs/{run_id}", x_syshealth_key.strip())
+    except FtstError as e:
+        raise HTTPException(502, str(e))
+    if code != 200:
+        raise HTTPException(code, data.get("error") or "FTST error")
+    return data
+
+
+class FtstPropagate(BaseModel):
+    systems: list[str] | Literal["all"]
+    host: str = Field(min_length=1, max_length=500)
+    user: str = Field("", max_length=200)
+    password: str = Field("", max_length=500)
+
+
+@app.post("/api/ftst/propagate")
+def ftst_propagate(body: FtstPropagate, sid: str = Depends(current_session), x_syshealth_key: str = Header("")):
+    """Write FTST_HOST/USER/PASSWORD and FTST_API (= this session's key) into ~/.bashrc of the systems."""
+    key = x_syshealth_key.strip()
+    if not body.user.strip() or not body.password:
+        raise HTTPException(400, "User and password are required")
+    # bashrc values are double-quoted, so a literal "$" (e.g. in a password) must be written as "\$"
+    lit = lambda v: v.replace("$", "\\$")  # noqa: E731
+    want = {"FTST_HOST": lit(body.host.strip()), "FTST_USER": lit(body.user.strip()),
+            "FTST_PASSWORD": lit(body.password), "FTST_API": key}
+    if any("\n" in v or "\r" in v for v in want.values()):
+        raise HTTPException(400, "Values cannot contain newlines")
+    rows = db.q("SELECT id, hostname, display_name, env FROM systems WHERE session_id=?", (sid,))
+    if body.systems != "all":
+        wanted = set(body.systems)
+        rows = [r for r in rows if r["id"] in wanted]
+    if not rows:
+        raise HTTPException(400, "No systems selected")
+    results = []
+    for r in rows:
+        current = {e.get("name"): e.get("value") for e in _loads(r["env"], []) or []}
+        changed = [n for n, v in want.items() if current.get(n) != v]
+        for n in changed:
+            queue(r["id"], "env_set", {"name": n, "value": want[n]})
+        results.append({"id": r["id"], "name": _name(r), "changed": changed})
+    # register the key now, so the first progress bar from a fresh system isn't rejected
+    try:
+        _ftst_register(key)
+    except FtstError:
+        pass
+    return {"ok": True, "results": results}
 
 
 _HERE = Path(__file__).resolve().parent
