@@ -166,7 +166,7 @@ h3 { font-size: 13px; margin: 0 0 8px; font-weight: 650; color: var(--text-secon
 .btn.icon { padding: 6px; width: 30px; height: 30px; justify-content: center; }
 .btn svg { width: 15px; height: 15px; }
 
-input[type=text], input[type=search], textarea, select {
+input[type=text], input[type=search], input[type=password], textarea, select {
   font: inherit; color: var(--text-primary); background: var(--glass-strong);
   border: 1px solid var(--glass-border); border-radius: var(--radius-s); padding: 8px 11px; outline: none;
   box-shadow: inset 0 1px 2px rgba(0,0,0,.05);
@@ -394,3 +394,32 @@ body.signed-out header.top nav, body.signed-out .top-right, body.signed-out main
 .keybox { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-radius: var(--radius-m); background: var(--inset); }
 .keybox .mono { flex: 1; min-width: 0; overflow-wrap: anywhere; user-select: all; }
 @media (max-width: 720px) { .welcome-cards { grid-template-columns: 1fr; } }
+
+/* ------------------------------------------------------------- progress */
+/* Run cards are flat panels inside one glass card (no per-card blur), and
+   nothing animates between polls: bars jump to their new width. */
+.runs { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 12px; align-items: start; }
+.run { background: var(--inset); border-radius: var(--radius-l); padding: 14px 16px; min-width: 0; }
+.run-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.run-title { flex: 1; min-width: 0; display: grid; }
+.run-title b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-title small { color: var(--text-tertiary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run .btn.icon { width: 26px; height: 26px; padding: 4px; }
+.pbars { display: grid; gap: 12px; }
+.pbar.child { padding-left: 14px; border-left: 2px solid var(--hairline); }
+.pbar-top { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; margin-bottom: 5px; }
+.pbar-top .desc { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pbar-top .pct { font-weight: 650; font-variant-numeric: tabular-nums; }
+.pbar .bar { height: 8px; }
+.pbar .bar > span { transition: none; }
+.pbar.done .bar > span { background: var(--good); }
+.pbar.halted .bar > span { background: var(--warning); }
+.pbar.indeterminate .bar > span { opacity: .3; }
+.pbar-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--text-secondary); margin-top: 5px; font-variant-numeric: tabular-nums; }
+.pbar-meta b { color: var(--text-primary); font-weight: 600; }
+.pbar .chips { margin-top: 6px; }
+.ftst-card { display: grid; gap: 8px; }
+.ftst-card .head, .ftst-card .meta { margin: 0; }
+.ftst-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent), var(--glass-shadow); }
+.pill.update { color: var(--accent); background: rgba(37, 125, 224, .12); }
+@media (max-width: 720px) { .runs { grid-template-columns: 1fr; } }
