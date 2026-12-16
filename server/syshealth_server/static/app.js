@@ -326,8 +326,18 @@ function openSystem(id) {
 // ================================================================= dialogs
 const dlg = {
   el: null,
-  open(html, bind) {
-    this.el ||= $("#dialog");
+  closers: [],
+  /** Run fn once when the dialog that is open now closes (or is replaced by another). */
+  onClose(fn) { this.closers.push(fn); },
+  _runClosers() { const fns = this.closers.splice(0); fns.forEach((f) => f()); },
+  open(html, bind, { wide = false } = {}) {
+    if (!this.el) {
+      this.el = $("#dialog");
+      // "close" is dispatched later; by then another dialog may already be open
+      this.el.addEventListener("close", () => { if (!this.el.open) this._runClosers(); });
+    }
+    this._runClosers();
+    this.el.classList.toggle("wide", wide);
     $("#dialogBody").innerHTML = html;
     if (!this.el.open) this.el.showModal();
     $$("[data-close]", this.el).forEach((b) => b.addEventListener("click", () => this.close()));
@@ -895,6 +905,8 @@ function describeCmd(c) {
     case "env_delete": return `Delete <span class="mono">${esc(p.name)}</span>`;
     case "ssh_keygen": return `Generate SSH key`;
     case "self_update": return `Update client to ${esc(p.version)}`;
+    case "agent_launch": return `Start ${esc(AGENT_INFO[p.kind]?.label || p.kind)} in <span class="mono">${esc(p.name)}</span>`;
+    case "agent_stop": return `Stop <span class="mono">${esc(p.name)}</span>`;
     case "env_rename": return `Rename <span class="mono">${esc(p.name)}</span> to <span class="mono">${esc(p.new_name)}</span>`;
     case "authorized_key_add": return `Authorize key from ${esc(graph.name(p.source))}`;
     case "authorized_key_remove": return `Remove key of ${esc(graph.name(p.source))}`;
@@ -1245,6 +1257,393 @@ function initProgress() {
   });
 }
 
+// ================================================================== agents
+// Coding agents in tmux sessions on the systems. The list polls every 4 s only
+// while this tab (or the new-agent wizard) is open and the browser tab is
+// visible. A terminal view polls its screen every 0.7 s only while it is open.
+const AGENTS_POLL_MS = 4000;
+const AGENT_INFO = {
+  claude: { label: "Claude Code", short: "Claude", what: "Runs claude remote-control, so you can drive it from claude.ai/code or the Claude app." },
+  opencode: { label: "opencode", short: "opencode", what: "Runs the opencode terminal UI. Watch and type here, or attach over SSH." },
+  shell: { label: "Shell", short: "Shell", what: "" },
+  install_claude: { label: "Claude Code install", short: "Install" },
+  login_claude: { label: "Claude Code sign-in", short: "Sign-in" },
+  install_opencode: { label: "opencode install", short: "Install" },
+  tmux: { label: "tmux", short: "tmux" },
+};
+const agents = {
+  data: null, timer: null, busy: false, failures: 0, seenCmds: new Set(), firstLoad: true,
+  showAll: localStorage.getItem("syshealth.agentsAll") === "1",
+  last: JSON.parse(localStorage.getItem("syshealth.agentLast") || "{}"),
+};
+const CLAUDE_URL = /https:\/\/claude\.ai\/code[^\s'"<>|│]*/g;
+const PROMPT = /\((?:y\/n|Y\/n|y\/N)\)|\[(?:y\/N|Y\/n|y\/n)\]/i;
+
+function linkify(text) {
+  return esc(text).replace(/https?:\/\/[^\s<>"'|│]+/g, (u) => `<a href="${u}" target="_blank" rel="noopener">${u}</a>`);
+}
+
+/** What a system still needs before it can run an agent of this kind ("" when ready). */
+function agentNeeds(s, kind) {
+  if (!s.supported) return { block: `client ${s.client_version || "?"} is too old; update it to ${agents.data?.since || "0.2.0"} first`, short: "Client too old" };
+  if (s.status !== "up") return { block: "the system is down", short: "Down" };
+  const t = s.tools || {};
+  if (!t.at) return { checking: true, short: "Checking…" };
+  const steps = [];
+  if (!t.tmux) steps.push({ id: "tmux", text: "tmux is not installed. Install it with your package manager (for example <span class=\"mono\">sudo apt install tmux</span>), then check again.", manual: true });
+  if (kind === "claude") {
+    if (!t.claude) steps.push({ id: "install_claude", text: "Install Claude Code (the official installer, into ~/.local/bin, no sudo)", action: "Install" });
+    else if (!t.claude.logged_in || t.claude.auth_method !== "claude.ai") {
+      steps.push({ id: "login_claude", action: "Sign in",
+        text: t.claude.logged_in ? `Claude Code is signed in with ${esc(t.claude.auth_method)}; Remote Control needs a claude.ai account. Sign in with one.`
+          : "Sign in to Claude Code with your claude.ai account. Open the link it shows, then paste the code back into the terminal." });
+    }
+  } else if (kind === "opencode") {
+    if (!t.opencode) steps.push({ id: "install_opencode", text: "Install opencode (the official installer, into ~/.opencode/bin, no sudo)", action: "Install" });
+  }
+  return { steps, short: steps.length ? (steps[0].manual ? "Needs tmux" : steps[0].action === "Sign in" ? "Needs sign-in" : "Needs install") : "Ready" };
+}
+
+function agentState(sess) {
+  if (sess.kind === "tmux") return sess.attached ? `<span class="pill up">${ICON.up}Attached</span>` : `<span class="pill pending">tmux</span>`;
+  if (sess.state === "exited") return `<span class="pill down">${ICON.down}Exited</span>`;
+  if (sess.needs_input) return `<span class="pill warning">${ICON.warning}Waiting for you</span>`;
+  return `<span class="pill up">${ICON.up}Running</span>`;
+}
+
+function renderAgents() {
+  const d = agents.data;
+  const root = $("#agentList");
+  if (!d) { setHTML(root, `<div class="empty">Loading…</div>`); return; }
+  const rows = [];
+  let running = 0;
+  for (const s of d.systems) {
+    for (const c of s.commands) {
+      if (c.kind !== "agent_launch") continue;
+      if (c.status === "pending" || c.status === "sent") {
+        rows.push(`<div class="agent-row"><div class="agent-kind ${esc(c.agent)}">${esc(AGENT_INFO[c.agent]?.short || c.agent)}</div>
+          <div class="agent-main"><b>${esc(c.name)}</b><small>${esc(s.name)} · starting…</small></div><span class="pill pending">${ICON.pending}${s.status === "up" ? "Starting" : "Waiting for system"}</span><div></div></div>`);
+      } else if (c.status === "failed") {
+        rows.push(`<div class="agent-row failed"><div class="agent-kind ${esc(c.agent)}">${esc(AGENT_INFO[c.agent]?.short || c.agent)}</div>
+          <div class="agent-main"><b>${esc(c.name)}</b><small>${esc(s.name)} · ${esc(c.result || "failed")}</small></div><span class="pill critical">${ICON.critical}Didn't start</span><div></div></div>`);
+      }
+    }
+    for (const a of s.sessions) {
+      if (a.kind === "tmux" && !agents.showAll) continue;
+      if (a.kind !== "tmux" && a.state !== "exited") running++;
+      const info = AGENT_INFO[a.kind] || { short: a.kind };
+      const dir = (a.dir || "").replace(s.home || "\u0000", "~");
+      rows.push(`<div class="agent-row" data-sys="${esc(s.id)}" data-name="${esc(a.name)}">
+        <div class="agent-kind ${esc(a.kind)}">${esc(info.short)}</div>
+        <div class="agent-main"><b>${esc(a.name)}</b><small>${esc(s.name)} · <span class="mono">${esc(dir)}</span> · started ${agoCoarse(a.created)}</small></div>
+        ${agentState(a)}
+        <div class="agent-actions">
+          ${a.url ? `<a class="btn small" href="${esc(a.url)}" target="_blank" rel="noopener" title="Open this Remote Control session at claude.ai/code">Open in Claude</a>` : ""}
+          <button class="btn small" data-term title="Watch the screen and type into it">Terminal</button>
+          <button class="btn icon small danger" data-stop title="Stop: ends the tmux session" aria-label="Stop">${ICON.trash}</button>
+        </div></div>`);
+    }
+  }
+  const nSys = d.systems.filter((s) => s.sessions.some((a) => a.kind !== "tmux")).length;
+  $("#agentsSummary").textContent = running ? `${running} agent${running === 1 ? "" : "s"} on ${nSys} system${nSys === 1 ? "" : "s"}` : "";
+  setHTML(root, rows.length ? rows.join("") : `<div class="empty">${d.systems.length ? "No agents yet. Start one with “New agent”: it runs in a tmux session, so it keeps going when you close this page." : "No systems have reported yet."}</div>`);
+}
+
+async function pollAgents() {
+  clearTimeout(agents.timer); agents.timer = null;
+  const wanted = (state.view === "agents" || wizard.open) && !document.hidden && session.key;
+  if (!wanted) return;
+  if (!agents.busy) {
+    agents.busy = true;
+    try {
+      agents.data = await api("GET", "/api/agents");
+      agents.failures = 0;
+      // tell about launches that failed since the last look
+      for (const s of agents.data.systems) for (const c of s.commands) {
+        if (agents.seenCmds.has(c.id) || c.status === "pending" || c.status === "sent") continue;
+        agents.seenCmds.add(c.id);
+        if (!agents.firstLoad && c.status === "failed") toast(`${s.name}: ${c.result}`, "error");
+      }
+      agents.firstLoad = false;
+      if (state.view === "agents" && !dlg.isOpen) renderAgents();
+      if (wizard.open) wizard.render();
+    } catch (e) {
+      agents.failures++;
+    } finally { agents.busy = false; }
+  }
+  agents.timer = setTimeout(pollAgents, agents.failures ? Math.min(30000, AGENTS_POLL_MS * 2 ** agents.failures) : wizard.open ? 1500 : AGENTS_POLL_MS);
+}
+
+// ---------------------------------------------------------------- terminal
+/** A live view of one tmux session: polls its screen, sends what you type. */
+class Term {
+  constructor(el, sys, name, { onGone } = {}) {
+    Object.assign(this, { el, sys, name, onGone, timer: null, stopped: false, text: null, queue: [], flushT: null, live: false, gone: false });
+    el.innerHTML = `<div class="term-wrap"><pre class="term" tabindex="0" aria-label="Terminal ${esc(name)}"><span class="faint">Connecting…</span></pre>
+      <div class="term-status"><span class="term-live"></span><span class="term-hint">Click the screen to type into it.</span><div class="spacer"></div><span class="term-link"></span></div></div>
+      <div class="term-keys">
+        <span class="term-yn" hidden><button class="btn small primary" data-k='[{"text":"y"},{"key":"Enter"}]'>Yes (y)</button><button class="btn small" data-k='[{"text":"n"},{"key":"Enter"}]'>No (n)</button></span>
+        <button class="btn small" data-k='[{"key":"Enter"}]'>Enter</button><button class="btn small" data-k='[{"key":"Escape"}]'>Esc</button>
+        <button class="btn small" data-k='[{"key":"C-c"}]'>Ctrl-C</button><button class="btn small" data-k='[{"key":"Tab"}]'>Tab</button>
+        <button class="btn small" data-k='[{"key":"Up"}]'>↑</button><button class="btn small" data-k='[{"key":"Down"}]'>↓</button>
+        <form class="term-send"><input type="text" placeholder="Text to send" autocomplete="off" spellcheck="false"><button class="btn small" type="submit">Send ⏎</button></form>
+      </div>`;
+    this.pre = $(".term", el);
+    this.pre.addEventListener("keydown", (e) => this.onKey(e));
+    this.pre.addEventListener("paste", (e) => { e.preventDefault(); const t = e.clipboardData.getData("text"); if (t) this.send([{ text: t }]); });
+    el.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-k]");
+      if (b) { this.send(JSON.parse(b.dataset.k)); this.pre.focus(); }
+    });
+    $(".term-send", el).addEventListener("submit", (e) => {
+      e.preventDefault();
+      const i = $("input", e.target);
+      const keys = i.value ? [{ text: i.value }, { key: "Enter" }] : [{ key: "Enter" }];
+      i.value = ""; this.send(keys);
+    });
+    this.poll();
+  }
+  onKey(e) {
+    if (e.metaKey || e.isComposing) return;  // keep the browser's own shortcuts (copy etc.)
+    const named = { Enter: "Enter", Escape: "Escape", Backspace: "BSpace", Delete: "DC", ArrowUp: "Up", ArrowDown: "Down",
+      ArrowLeft: "Left", ArrowRight: "Right", Home: "Home", End: "End", PageUp: "PPage", PageDown: "NPage" };
+    let k = null;
+    if (e.key === "Tab") k = { key: e.shiftKey ? "BTab" : "Tab" };
+    else if (named[e.key]) k = { key: named[e.key] };
+    else if (/^F([1-9]|1[0-2])$/.test(e.key)) k = { key: e.key };
+    else if (e.ctrlKey && /^[a-z]$/i.test(e.key)) { if (e.key.toLowerCase() === "v") return; k = { key: `C-${e.key.toLowerCase()}` }; }
+    else if (e.altKey && /^[a-z]$/i.test(e.key)) k = { key: `M-${e.key.toLowerCase()}` };
+    else if (e.key.length === 1 && !e.ctrlKey) k = { text: e.key };
+    if (!k) return;
+    e.preventDefault(); e.stopPropagation();
+    this.send([k]);
+  }
+  send(keys) {
+    // merge typed characters, send at most every 40 ms
+    for (const k of keys) {
+      const last = this.queue[this.queue.length - 1];
+      if (k.text && last?.text) last.text += k.text; else this.queue.push({ ...k });
+    }
+    if (!this.flushT) this.flushT = setTimeout(() => this.flush(), 40);
+  }
+  async flush() {
+    this.flushT = null;
+    const keys = this.queue.splice(0);
+    if (!keys.length || this.stopped) return;
+    try { await api("POST", `/api/agents/${this.sys}/${encodeURIComponent(this.name)}/keys`, { keys }); }
+    catch (e) { toast(e.message, "error"); }
+    clearTimeout(this.timer); this.timer = setTimeout(() => this.poll(), 250);
+  }
+  async poll() {
+    clearTimeout(this.timer); this.timer = null;
+    if (this.stopped) return;
+    if (!document.hidden) {
+      try {
+        const r = await api("GET", `/api/agents/${this.sys}/${encodeURIComponent(this.name)}/screen`);
+        this.render(r);
+      } catch (e) { $(".term-live", this.el).textContent = "Server unreachable"; }
+    }
+    if (!this.stopped && !this.gone) this.timer = setTimeout(() => this.poll(), document.hidden ? 3000 : 700);
+  }
+  render(r) {
+    const live = $(".term-live", this.el);
+    live.textContent = r.gone ? "Session ended" : r.live ? "Live" : r.text != null ? "Reconnecting…" : "Connecting… (the system picks this up within a few seconds)";
+    live.className = `term-live ${r.gone ? "ended" : r.live ? "on" : ""}`;
+    if (r.text != null && r.text !== this.text) {
+      this.text = r.text;
+      const atBottom = this.pre.scrollHeight - this.pre.scrollTop - this.pre.clientHeight < 30;
+      const body = r.text.replace(/\s+$/, "");
+      this.pre.innerHTML = linkify(body) || `<span class="faint">(empty screen)</span>`;
+      if (atBottom || !this.seen) this.pre.scrollTop = this.pre.scrollHeight;
+      this.seen = true;
+      const tail = body.split("\n").filter((l) => l.trim()).pop() || "";
+      $(".term-yn", this.el).hidden = !PROMPT.test(tail);
+      const urls = body.match(CLAUDE_URL);
+      if (urls) setHTML($(".term-link", this.el), `<a class="btn small primary" href="${esc(urls[urls.length - 1])}" target="_blank" rel="noopener">Open in Claude</a>`);
+    }
+    if (r.gone && !this.gone) { this.gone = true; this.onGone?.(); }
+  }
+  stop() { this.stopped = true; clearTimeout(this.timer); clearTimeout(this.flushT); }
+}
+
+/** Open the terminal of one session in the dialog. */
+function termDialog(sysId, name) {
+  const s = agents.data?.systems.find((x) => x.id === sysId);
+  const a = s?.sessions.find((x) => x.name === name);
+  let term = null;
+  dlg.open(`<div class="row"><h2 style="margin:0">${esc(name)}</h2><span class="muted">on ${esc(s?.name || "?")}</span><div class="spacer"></div><button class="btn small" data-close>Close</button></div>
+    <div class="faint" style="font-size:12.5px;margin-top:4px">Over SSH: <span class="mono">tmux attach -t ${esc(name)}</span>${a?.kind === "claude" ? ". Remote Control asks once to enable it and to trust the folder: answer with Yes." : ""}</div>
+    <div class="body" id="termHost"></div>`, (root) => {
+    term = new Term($("#termHost", root), sysId, name, { onGone: () => pollAgents() });
+    dlg.onClose(() => { term.stop(); if (state.view === "agents") renderAgents(); });
+    setTimeout(() => term.pre.focus(), 50);
+  }, { wide: true });
+}
+
+// ------------------------------------------------------------------ wizard
+// Step 1: pick the agent. Step 2: pick a system; only if that system lacks
+// something (tmux, the agent, a claude.ai sign-in) does a setup list appear,
+// with one button per missing piece. Step 3: folder (and the permission mode
+// for Claude Code), then Start, which opens the new session's terminal.
+const wizard = {
+  open: false, step: 1, kind: null, sys: null, term: null, setupName: null, probeAsked: {},
+  start(kind) {
+    this.open = true; this.step = kind ? 2 : 1; this.kind = kind || null; this.sys = null; this.stopTerm();
+    this.autoPicked = false;
+    dlg.open(`<div id="wiz"></div>`, () => {}, { wide: true });
+    dlg.onClose(() => { this.open = false; this.stopTerm(); renderAgents(); });
+    $("#wiz").addEventListener("click", (e) => this.onClick(e));
+    $("#wiz").addEventListener("keydown", (e) => { if (e.key === "Enter" && this.step === 3 && e.target.tagName === "INPUT") { e.preventDefault(); this.launch(); } });
+    this.render(true);
+    pollAgents();
+  },
+  stopTerm() { this.term?.stop(); this.term = null; this.setupName = null; },
+  system() { return agents.data?.systems.find((s) => s.id === this.sys); },
+  head() {
+    const steps = ["Agent", "System", "Start"];
+    return `<div class="wiz-steps">${steps.map((t, i) => `<span class="${i + 1 === this.step ? "on" : i + 1 < this.step ? "done" : ""}">${i + 1}. ${t}</span>`).join("")}</div>`;
+  },
+  render(force = false) {
+    const root = $("#wiz");
+    if (!root) return;
+    if (this.step === 3 && !force) return;  // don't wipe what is being typed
+    if (this.step === 2 && this.term) { this.renderSetupList(); return; }
+    let html = this.head();
+    const d = agents.data;
+    if (this.step === 1) {
+      html += `<h2>New agent</h2><div class="body"><div class="agent-cards">
+        ${["claude", "opencode"].map((k) => `<button class="agent-card" data-kind="${k}"><span class="agent-kind ${k}">${AGENT_INFO[k].short}</span><b>${AGENT_INFO[k].label}</b><span class="muted">${AGENT_INFO[k].what}</span></button>`).join("")}
+      </div></div><div class="foot"><button class="btn" data-close>Cancel</button></div>`;
+    } else if (this.step === 2) {
+      html += `<h2>${AGENT_INFO[this.kind].label}: which system?</h2><div class="body">`;
+      if (!d) html += `<div class="empty">Loading…</div>`;
+      else {
+        if (!this.sys && !this.autoPicked && d.systems.length === 1 && !agentNeeds(d.systems[0], this.kind).block) {
+          this.sys = d.systems[0].id; this.autoPicked = true;
+        }
+        html += `<div class="wiz-systems">${d.systems.map((s) => {
+          const n = agentNeeds(s, this.kind);
+          const pill = n.block ? `<span class="pill down">${esc(n.short)}</span>` : n.checking ? `<span class="pill pending">${ICON.pending}Checking…</span>`
+            : n.steps.length ? `<span class="pill warning">${esc(n.short)}</span>` : `<span class="pill up">${ICON.up}Ready</span>`;
+          const ver = this.kind === "claude" ? s.tools?.claude?.version : s.tools?.opencode?.version;
+          return `<button class="choice wiz-sys ${s.id === this.sys ? "selected" : ""}" data-sys="${esc(s.id)}" ${n.block ? "disabled" : ""}>
+            <span style="flex:1;min-width:0;text-align:left"><b>${esc(s.name)}</b><br><small class="faint">${esc(s.username || "")}@${esc(s.hostname)}${ver ? ` · ${esc(AGENT_INFO[this.kind].label)} ${esc(ver)}` : ""}${n.block ? ` · ${esc(n.block)}` : ""}</small></span>${pill}</button>`;
+        }).join("") || `<div class="empty">No systems have reported yet.</div>`}</div><div id="wizSetup"></div>`;
+      }
+      html += `</div><div class="foot"><button class="btn" data-back>Back</button><div class="spacer"></div><button class="btn" data-close>Cancel</button></div>`;
+    }
+    setHTML(root, html);
+    if (this.step === 2) this.renderSetupList();
+    // systems whose tools were never checked get checked once
+    if (this.step === 2 && d) for (const s of d.systems) {
+      if (s.supported && s.status === "up" && !s.tools?.at && !s.probing && !this.probeAsked[s.id]) {
+        this.probeAsked[s.id] = true; api("POST", "/api/agents/probe", { system: s.id }).catch(() => {});
+      }
+    }
+  },
+  renderSetupList() {
+    const host = $("#wizSetup");
+    const s = this.system();
+    if (!host) return;
+    if (!s) { host.innerHTML = ""; return; }
+    const n = agentNeeds(s, this.kind);
+    if (n.block || n.checking) { host.innerHTML = ""; return; }
+    // nothing missing (any more): go straight on, unless a setup session still runs
+    if (!n.steps.length && !this.setupName) { this.toStep3(); return; }
+    let list = host.querySelector(".setup-list");
+    if (!list) {
+      host.innerHTML = `<h3 style="margin-top:6px">Set up ${esc(s.name)}</h3><div class="setup-list"></div><div class="setup-term"></div>`;
+      list = host.querySelector(".setup-list");
+    }
+    setHTML(list, (n.steps.length ? n.steps.map((st) => `<div class="setup-step"><span class="dot"></span><span style="flex:1">${st.text}</span>
+      ${st.manual ? "" : `<button class="btn small primary" data-setup="${st.id}" ${this.setupName ? "disabled" : ""}>${st.action}</button>`}</div>`).join("")
+      : `<div class="setup-step ok"><span class="dot"></span><span style="flex:1">All set.</span><button class="btn small primary" data-next>Continue</button></div>`)
+      + `<div class="faint" style="font-size:12px;display:flex;gap:8px;align-items:center">${s.probing ? "Checking…" : `Checked ${agoCoarse(s.tools.at)}.`} <button class="btn small" data-recheck ${s.probing ? "disabled" : ""}>Check again</button></div>`);
+  },
+  toStep3() {
+    this.step = 3; this.stopTerm();
+    const s = this.system();
+    agents.last = { kind: this.kind, sys: this.sys }; localStorage.setItem("syshealth.agentLast", JSON.stringify(agents.last));
+    const dirs = s.dirs || [];
+    const claude = this.kind === "claude";
+    setHTML($("#wiz"), `${this.head()}<h2>Start ${AGENT_INFO[this.kind].label} on ${esc(s.name)}</h2>
+      <div class="body">
+        <label class="field">Folder<input type="text" id="wDir" class="mono" list="wDirs" value="${esc(dirs[0] ? dirs[0].replace(s.home || "\u0000", "~") : "~")}" autocomplete="off" spellcheck="false"></label>
+        <datalist id="wDirs">${dirs.map((x) => `<option value="${esc(x.replace(s.home || "\u0000", "~"))}">`).join("")}</datalist>
+        <label class="faint" style="font-size:12.5px;display:flex;gap:6px;align-items:center;margin-top:-6px"><input type="checkbox" id="wMk"> Create the folder if it doesn't exist</label>
+        ${claude ? `<label class="field">Permission mode<select id="wMode">
+          <option value="default">Ask before edits and commands (default)</option><option value="acceptEdits">Accept edits automatically</option>
+          <option value="plan">Plan only</option><option value="bypassPermissions">Bypass all permission checks</option></select></label>` : ""}
+        ${!claude && !(s.tools?.opencode?.providers || []).length ? `<div class="faint" style="font-size:12.5px">No model provider found yet: once opencode runs, type <span class="mono">/connect</span> in its terminal to sign in to one.</div>` : ""}
+        <details><summary class="faint" style="font-size:12.5px;cursor:pointer">Session name</summary>
+          <label class="field" style="margin-top:8px">tmux session name<input type="text" id="wName" class="mono" placeholder="automatic" maxlength="40" autocomplete="off" spellcheck="false"></label></details>
+      </div>
+      <div class="foot"><button class="btn" data-back>Back</button><div class="spacer"></div><button class="btn" data-close>Cancel</button><button class="btn primary" id="wGo">Start</button></div>`);
+    $("#wDir").focus();
+  },
+  async launch() {
+    const s = this.system();
+    const name = $("#wName")?.value.trim() || "";
+    if (name && !/^[A-Za-z0-9_-]{1,40}$/.test(name)) { toast("Session names use letters, digits, - and _.", "error"); return; }
+    $("#wGo").disabled = true;
+    try {
+      const r = await api("POST", "/api/agents/launch", { system: s.id, kind: this.kind, name, dir: $("#wDir").value.trim() || "~",
+        create_dir: $("#wMk").checked, permission_mode: $("#wMode")?.value || "default" });
+      dlg.close();
+      await pollAgents();
+      termDialog(s.id, r.name);
+    } catch (e) { toast(e.message, "error"); $("#wGo").disabled = false; }
+  },
+  async onClick(e) {
+    const t = e.target;
+    if (t.closest("[data-close]")) { dlg.close(); return; }
+    if (t.closest("[data-kind]")) { this.kind = t.closest("[data-kind]").dataset.kind; this.step = 2; this.render(true); return; }
+    if (t.closest("[data-back]")) { this.stopTerm(); this.autoPicked = true; if (this.step === 3) { this.step = 2; this.sys = null; } else { this.step = 1; } this.render(true); return; }
+    if (t.closest("#wGo")) { this.launch(); return; }
+    if (t.closest("[data-next]")) { this.toStep3(); return; }
+    const sysBtn = t.closest("[data-sys]");
+    if (sysBtn && !sysBtn.disabled) { this.sys = sysBtn.dataset.sys; this.stopTerm(); this.render(true); return; }
+    if (t.closest("[data-recheck]")) {
+      try { await api("POST", "/api/agents/probe", { system: this.sys }); } catch (err) { toast(err.message, "error"); }
+      pollAgents(); return;
+    }
+    const setup = t.closest("[data-setup]");
+    if (setup) {
+      try {
+        const r = await api("POST", "/api/agents/launch", { system: this.sys, kind: setup.dataset.setup });
+        this.setupName = r.name;
+        const host = $(".setup-term");
+        this.term = new Term(host, this.sys, r.name, { onGone: async () => {
+          // the setup session ends on success: check the tools again
+          try { await api("POST", "/api/agents/probe", { system: this.sys }); } catch { /* shown on next poll */ }
+          this.setupName = null; pollAgents();
+        } });
+        setTimeout(() => this.term?.pre.focus(), 50);
+        this.renderSetupList();
+      } catch (err) { toast(err.message, "error"); }
+    }
+  },
+};
+
+function initAgents() {
+  $("#agentNew").addEventListener("click", () => wizard.start());
+  $("#agentsAll").checked = agents.showAll;
+  $("#agentsAll").addEventListener("change", (e) => {
+    agents.showAll = e.target.checked; localStorage.setItem("syshealth.agentsAll", agents.showAll ? "1" : "0"); renderAgents();
+  });
+  $("#agentList").addEventListener("click", async (e) => {
+    const row = e.target.closest(".agent-row[data-sys]");
+    if (!row) return;
+    const { sys, name } = row.dataset;
+    if (e.target.closest("[data-term]")) termDialog(sys, name);
+    else if (e.target.closest("[data-stop]")) {
+      if (!(await confirmDialog(`Stop ${name}?`, "Ends the tmux session and everything running in it.", "Stop"))) return;
+      try { await api("DELETE", `/api/agents/${sys}/${encodeURIComponent(name)}`); toast(`Stopping ${name}.`); } catch (err) { toast(err.message, "error"); }
+      setTimeout(pollAgents, 2500); setTimeout(pollAgents, 8000);
+    }
+  });
+}
+
 // ================================================================ routing
 function switchView(v) {
   state.view = v;
@@ -1255,6 +1654,7 @@ function switchView(v) {
   requestAnimationFrame(() => $$(".segmented").forEach(placeLens));
   refresh(true);
   if (v === "progress") { renderProgress(); pollProgress(); }
+  if (v === "agents") { renderAgents(); pollAgents(); }
 }
 
 let refreshing = false;
@@ -1291,6 +1691,7 @@ function showWelcome(msg) {
   if (msg) toast(msg, "error");
 }
 function resetState() {
+  Object.assign(agents, { data: null, firstLoad: true }); agents.seenCmds.clear(); $("#agentList").innerHTML = ""; $("#agentList").__html = null;
   Object.assign(ftst, { data: null, selected: null }); ftst.runEls.clear(); $("#ftstRuns").innerHTML = ""; $("#ftstRuns").__html = null;
   Object.assign(state, { systems: [], graph: null, open: new Set(), selected: new Set(), details: new Map() });
   Object.assign(graph, { nodes: [], edges: [], pending: [], pos: {}, _sig: null, _loadedOnce: false });
@@ -1304,7 +1705,7 @@ async function enter() {
   $("#welcome").hidden = true;
   $("#sessionName").textContent = session.info.name;
   const v = location.hash.slice(1);
-  switchView(["dashboard", "connections", "systems", "progress"].includes(v) ? v : "dashboard");
+  switchView(["dashboard", "connections", "systems", "progress", "agents"].includes(v) ? v : "dashboard");
 }
 function signOut(msg) {
   session.key = ""; session.info = null;
@@ -1381,12 +1782,13 @@ function init() {
   // Nothing runs while the tab is in the background.
   document.addEventListener("visibilitychange", () => {
     document.body.classList.toggle("tab-hidden", document.hidden);
-    if (!document.hidden) { refresh(true); pollProgress(); }
+    if (!document.hidden) { refresh(true); pollProgress(); pollAgents(); }
   });
   $("#sessionBtn").addEventListener("click", sessionDialog);
   setupSegmented($("#tabs"), (b) => switchView(b.dataset.view));
   graph.init();
   initProgress();
+  initAgents();
   $("#sysFilter").addEventListener("input", renderSystems);
   $("#selAll").addEventListener("change", (e) => {
     state.selected = e.target.checked ? new Set(state.systems.map((s) => s.id)) : new Set();

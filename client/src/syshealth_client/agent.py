@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, bashrc, sshkeys, update
+from . import __version__, agents, bashrc, sshkeys, update
 from .metrics import Collector
 
 log = logging.getLogger("syshealth")
@@ -174,6 +174,14 @@ class Agent:
         self._file_lock = threading.Lock()
         self._restart = False
         self._result_data: dict | None = None
+        self.agents = agents.Agents(target, state_dir(target), self._bashrc_env)
+
+    def _bashrc_env(self) -> dict:
+        try:
+            content = self.target.bashrc.read_text(errors="replace")
+        except OSError:
+            return {}
+        return {v["name"]: v["value"] for v in bashrc.env_vars(content)}
 
     # --------------------------------------------------------------- payload
     def snapshot(self) -> dict:
@@ -194,11 +202,23 @@ class Agent:
             },
             "env": bashrc.env_vars(content),
             "bashrc_exists": self.target.bashrc.exists(),
+            "agents": self.agents.report(),
         }
 
     # -------------------------------------------------------------- commands
     def execute(self, cmd: dict) -> tuple[bool, str]:
         kind, p = cmd.get("kind"), cmd.get("payload") or {}
+        if kind == "agent_probe":
+            self._result_data = self.agents.probe()
+            return True, "checked agent tools"
+        if kind == "agent_launch":
+            ok, msg, data = self.agents.launch(p)
+            self._result_data = data
+            return ok, msg
+        if kind == "agent_stop":
+            return self.agents.stop(p.get("name", ""))
+        if kind == "agent_watch":
+            return True, self.agents.watch(p.get("name", ""), self._post_screen)
         with self._file_lock:
             if kind == "env_set":
                 content = _read_or_empty(self.target.bashrc)
@@ -277,6 +297,9 @@ class Agent:
                 log.debug("command poll failed: %s", e)
                 self._stop.wait(backoff)
                 backoff = min(backoff * 2, 60)
+
+    def _post_screen(self, body: dict) -> dict:
+        return self.api.request("POST", "/api/agent/screen", dict(body, id=self.id), timeout=20)
 
     def heartbeat(self) -> dict:
         res = self.api.request("POST", "/api/agent/heartbeat", self.snapshot())

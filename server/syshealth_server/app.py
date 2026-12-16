@@ -220,6 +220,7 @@ class Heartbeat(BaseModel):
     ssh: dict = Field(default_factory=dict)
     env: list = Field(default_factory=list)
     bashrc_exists: Optional[bool] = None
+    agents: Optional[dict] = None
 
 
 @app.post("/api/agent/heartbeat")
@@ -245,14 +246,15 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
         state = json.dumps(m)
         ssh = json.dumps(hb.ssh or {})
         env = json.dumps(hb.env or [])
+        agents = json.dumps(hb.agents) if hb.agents is not None else None
         if exists:
             c.execute("UPDATE systems SET hostname=?, username=?, client_version=?, last_seen=?, "
-                      "state=?, ssh=?, env=? WHERE id=?",
-                      (hostname, hb.username, hb.client_version, now, state, ssh, env, hb.id))
+                      "state=?, ssh=?, env=?, agents=? WHERE id=?",
+                      (hostname, hb.username, hb.client_version, now, state, ssh, env, agents, hb.id))
         else:
             c.execute("INSERT INTO systems(id, session_id, hostname, username, client_version, first_seen, "
-                      "last_seen, state, ssh, env) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                      (hb.id, sid, hostname, hb.username, hb.client_version, now, now, state, ssh, env))
+                      "last_seen, state, ssh, env, agents) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                      (hb.id, sid, hostname, hb.username, hb.client_version, now, now, state, ssh, env, agents))
         c.execute("INSERT INTO samples(system_id, ts, cpu, mem, swap, disk, load1, iowait, fd_pct, io_util, "
                   "arc_hit) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                   (hb.id, now, cpu.get("percent"), mem.get("percent"), mem.get("swap_percent"),
@@ -330,6 +332,8 @@ def agent_command_result(cid: int, res: CommandResult, x_syshealth_key: Optional
          "AND system_id IN (SELECT id FROM systems WHERE session_id=?)",
          ("done" if res.ok else "failed", res.message[:2000], time.time(), cid, res.id, sid))
     cmd = db.one("SELECT kind, payload FROM commands WHERE id=? AND system_id=?", (cid, res.id))
+    if cmd and cmd["kind"] == "agent_probe" and res.ok and res.data:
+        _store_agent_tools(res.id, res.data)
     if cmd and cmd["kind"] == "ssh_keygen":
         p = _loads(cmd["payload"], {})
         line = ((res.data or {}).get("public_key") or "").strip()
@@ -491,7 +495,7 @@ def availability(hours: float = Query(24, gt=0, le=24 * 90), system: Optional[st
 def list_commands(system: Optional[str] = None, limit: int = Query(50, ge=1, le=500),
                   sid: str = Depends(current_session)):
     sql = ("SELECT c.*, COALESCE(s.display_name, s.hostname) AS system_name FROM commands c "
-           "JOIN systems s ON s.id=c.system_id WHERE s.session_id=?")
+           "JOIN systems s ON s.id=c.system_id WHERE s.session_id=? AND c.kind NOT IN ('agent_watch','agent_probe')")
     args: list = [sid]
     if system:
         sql += " AND c.system_id=?"
@@ -762,6 +766,222 @@ def update_clients(body: UpdateIn, sid: str = Depends(current_session)):
             res = "queued"
         results.append({"id": r["id"], "name": _name(r), "version": r["client_version"], "result": res})
     return {"latest": info["version"], "results": results}
+
+
+# ---------------------------------------------------------------- agents
+# Coding agents (Claude Code remote control, opencode) in tmux sessions on the
+# systems. The client reports its tmux sessions and which tools are installed in
+# every heartbeat. While someone has a session open in the dashboard, the
+# client sends that session's screen here and picks up the keys typed in the
+# browser (all in memory; nothing about screens is stored).
+AGENTS_SINCE = (0, 2, 0)  # first client version that can run agents
+AGENT_KINDS = ("claude", "opencode", "shell")
+AGENT_SETUP = ("install_claude", "login_claude", "install_opencode")
+SETUP_SESSION = {"install_claude": "setup-claude", "login_claude": "login-claude", "install_opencode": "setup-opencode"}
+PERMISSION_MODES = ("default", "acceptEdits", "plan", "auto", "bypassPermissions")
+_SESSION_NAME = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_KEY_NAME = re.compile(r"^(C-[a-z]|M-[a-z]|Enter|Escape|Tab|BTab|BSpace|DC|Up|Down|Left|Right|Home|End|PPage|NPage|Space|F[1-9]|F1[0-2])$")
+SCREEN_VIEWER_TTL = 20.0   # the client stops sending a screen nobody has looked at for this long
+SCREEN_WAIT = 1.2          # how long a screen post waits for keys before returning
+_screens: dict[tuple, dict] = {}
+
+
+def _store_agent_tools(system_id: str, tools: dict) -> None:
+    r = db.one("SELECT agents FROM systems WHERE id=?", (system_id,))
+    if not r:
+        return
+    a = _loads(r["agents"], {}) or {}
+    a["tools"] = tools
+    db.x("UPDATE systems SET agents=? WHERE id=?", (json.dumps(a), system_id))
+
+
+def _screen(system_id: str, name: str) -> dict:
+    s = _screens.get((system_id, name))
+    if s is None:
+        s = _screens[(system_id, name)] = {"text": None, "at": 0.0, "gone": False, "viewer_at": 0.0,
+                                           "watch_at": 0.0, "keys": [], "event": None}
+    return s
+
+
+def _agent_system(system_id: str, sid: str):
+    row = _system_or_404(system_id, sid)
+    if _vtuple(row["client_version"]) < AGENTS_SINCE:
+        raise HTTPException(400, f"{_name(row)} runs client {row['client_version'] or '?'}; update it to "
+                                 f"{'.'.join(map(str, AGENTS_SINCE))} or newer to run agents")
+    return row
+
+
+@app.get("/api/agents")
+def list_agents(sid: str = Depends(current_session)):
+    now = time.time()
+    rows = db.q("SELECT id, hostname, display_name, username, client_version, last_seen, agents FROM systems "
+                "WHERE session_id=? ORDER BY COALESCE(display_name, hostname) COLLATE NOCASE", (sid,))
+    cmds: dict[str, list] = {}
+    for c in db.q("SELECT c.id, c.system_id, c.kind, c.payload, c.status, c.result, c.updated FROM commands c "
+                  "JOIN systems s ON s.id=c.system_id WHERE s.session_id=? AND c.kind IN ('agent_launch','agent_stop') "
+                  "AND (c.status IN ('pending','sent') OR c.updated > ?) ORDER BY c.id", (sid, now - 600)):
+        p = _loads(c["payload"], {})
+        cmds.setdefault(c["system_id"], []).append({"id": c["id"], "kind": c["kind"], "name": p.get("name"),
+                                                    "agent": p.get("kind"), "status": c["status"],
+                                                    "result": c["result"], "updated": c["updated"]})
+    probing = {r["system_id"] for r in db.q(
+        "SELECT system_id FROM commands WHERE kind='agent_probe' AND status IN ('pending','sent') "
+        "AND system_id IN (SELECT id FROM systems WHERE session_id=?)", (sid,))}
+    out = []
+    for r in rows:
+        a = _loads(r["agents"], {}) or {}
+        out.append({"id": r["id"], "name": _name(r), "hostname": r["hostname"], "username": r["username"],
+                    "client_version": r["client_version"], "status": _status(r["last_seen"], now),
+                    "supported": _vtuple(r["client_version"]) >= AGENTS_SINCE,
+                    "tools": a.get("tools") or {}, "sessions": a.get("sessions") or [], "dirs": a.get("dirs") or [],
+                    "home": a.get("home"), "commands": cmds.get(r["id"], []), "probing": r["id"] in probing})
+    return {"now": now, "since": ".".join(map(str, AGENTS_SINCE)), "systems": out}
+
+
+class AgentProbeIn(BaseModel):
+    system: str
+
+
+@app.post("/api/agents/probe")
+def agents_probe(body: AgentProbeIn, sid: str = Depends(current_session)):
+    _agent_system(body.system, sid)
+    if not db.one("SELECT 1 FROM commands WHERE system_id=? AND kind='agent_probe' AND status IN ('pending','sent')",
+                  (body.system,)):
+        queue(body.system, "agent_probe", {})
+    return {"ok": True}
+
+
+class AgentLaunchIn(BaseModel):
+    system: str
+    kind: str
+    name: str = Field("", max_length=40)
+    dir: str = Field("~", max_length=500)
+    title: str = Field("", max_length=80)
+    permission_mode: str = "default"
+    create_dir: bool = False
+
+
+def _slug(s: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]+", "-", s).strip("-")[:30]
+
+
+@app.post("/api/agents/launch")
+def agents_launch(body: AgentLaunchIn, sid: str = Depends(current_session)):
+    row = _agent_system(body.system, sid)
+    if body.kind not in AGENT_KINDS + AGENT_SETUP:
+        raise HTTPException(400, "Unknown agent")
+    if body.permission_mode not in PERMISSION_MODES:
+        raise HTTPException(400, "Unknown permission mode")
+    if any(ch in body.dir + body.title for ch in "\n\r\0"):
+        raise HTTPException(400, "Folder and title can't contain line breaks")
+    a = _loads(row["agents"], {}) or {}
+    taken = {s.get("name") for s in a.get("sessions") or []}
+    taken |= {(_loads(c["payload"], {}) or {}).get("name") for c in db.q(
+        "SELECT payload FROM commands WHERE system_id=? AND kind='agent_launch' AND status IN ('pending','sent')",
+        (body.system,))}
+    if body.kind in AGENT_SETUP:
+        name = SETUP_SESSION[body.kind]
+        if name in taken:  # already running: just show it
+            return {"ok": True, "name": name, "existing": True}
+    else:
+        name = body.name.strip()
+        if name:
+            if not _SESSION_NAME.match(name):
+                raise HTTPException(400, "Names use letters, digits, - and _ (at most 40)")
+            if name in taken:
+                raise HTTPException(409, f"{_name(row)} already has a tmux session called {name}")
+        else:
+            folder = body.dir.strip().rstrip("/")
+            base = _slug(f"{body.kind}-{folder.rsplit('/', 1)[-1]}") if folder not in ("", "~") else body.kind
+            name, n = base, 2
+            while name in taken:
+                name, n = f"{base}-{n}", n + 1
+    payload = {"kind": body.kind, "name": name, "dir": body.dir.strip() or "~", "title": body.title.strip(),
+               "permission_mode": body.permission_mode, "create_dir": body.create_dir}
+    _screens.pop((body.system, name), None)  # forget the screen of an earlier session with this name
+    cid = queue(body.system, "agent_launch", payload)
+    return {"ok": True, "name": name, "command": cid}
+
+
+@app.delete("/api/agents/{system_id}/{name}")
+def agents_stop(system_id: str, name: str, sid: str = Depends(current_session)):
+    _agent_system(system_id, sid)
+    if not _SESSION_NAME.match(name):
+        raise HTTPException(400, "Bad session name")
+    cid = queue(system_id, "agent_stop", {"name": name})
+    return {"ok": True, "command": cid}
+
+
+@app.get("/api/agents/{system_id}/{name}/screen")
+def agents_screen(system_id: str, name: str, sid: str = Depends(current_session)):
+    """The latest screen of a session. Asking for it keeps the client sending it."""
+    _agent_system(system_id, sid)
+    if not _SESSION_NAME.match(name):
+        raise HTTPException(400, "Bad session name")
+    now = time.time()
+    s = _screen(system_id, name)
+    s["viewer_at"] = now
+    live = now - s["at"] < 6
+    if not live and now - s["watch_at"] > 8:
+        s["watch_at"] = now
+        queue(system_id, "agent_watch", {"name": name})
+    return {"text": s["text"], "at": s["at"], "gone": s["gone"], "live": live, "now": now}
+
+
+class AgentKeysIn(BaseModel):
+    keys: list[dict] = Field(max_length=200)
+
+
+@app.post("/api/agents/{system_id}/{name}/keys")
+async def agents_keys(system_id: str, name: str, body: AgentKeysIn, sid: str = Depends(current_session)):
+    _agent_system(system_id, sid)
+    clean = []
+    for k in body.keys:
+        if isinstance(k.get("text"), str) and k["text"] and len(k["text"]) <= 4000:
+            clean.append({"text": k["text"]})
+        elif isinstance(k.get("key"), str) and _KEY_NAME.match(k["key"]):
+            clean.append({"key": k["key"]})
+    if not clean:
+        raise HTTPException(400, "No keys")
+    s = _screen(system_id, name)
+    s["keys"].extend(clean)
+    s["viewer_at"] = time.time()
+    if s["event"]:
+        s["event"].set()
+    return {"ok": True, "live": time.time() - s["at"] < 6}
+
+
+class ScreenIn(BaseModel):
+    id: str
+    name: str
+    hash: str = ""
+    text: Optional[str] = Field(None, max_length=400_000)
+    gone: bool = False
+
+
+@app.post("/api/agent/screen")
+async def agent_screen(body: ScreenIn, x_syshealth_key: Optional[str] = Header(None)):
+    sid = _check_key(x_syshealth_key)
+    if not db.one("SELECT 1 FROM systems WHERE id=? AND session_id=?", (body.id, sid)):
+        raise HTTPException(404, "Unknown system")
+    s = _screen(body.id, body.name)
+    now = time.time()
+    s["at"], s["gone"] = now, body.gone
+    if body.text is not None:
+        s["text"] = body.text
+    resend = s["text"] is None and not body.gone
+    if not s["keys"] and not body.gone and now - s["viewer_at"] < SCREEN_VIEWER_TTL:
+        s["event"] = ev = asyncio.Event()
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=SCREEN_WAIT)
+        except asyncio.TimeoutError:
+            pass
+        s["event"] = None
+    keys, s["keys"] = s["keys"], []
+    watch = not body.gone and time.time() - s["viewer_at"] < SCREEN_VIEWER_TTL
+    if not watch:
+        s["watch_at"] = 0.0
+    return {"keys": keys, "watch": watch, "resend": resend}
 
 
 # ------------------------------------------------------------------ FTST

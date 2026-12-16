@@ -13,6 +13,12 @@ at boot and
 * applies changes made in the dashboard: adding or removing keys in
   `authorized_keys`, and setting or deleting `export` lines in `~/.bashrc`
   (a backup of the previous version is kept as `*.syshealth.bak`).
+* starts coding agents (Claude Code remote control, opencode) in tmux
+  sessions when asked from the dashboard's Agents tab, reports the user's
+  tmux sessions and which agent tools are installed, and, while someone has
+  a session open in the dashboard, sends its screen and types the keys sent
+  back. Only fixed commands are started: the two agents, their official
+  installers and `claude auth login`.
 
 ## Configuration
 

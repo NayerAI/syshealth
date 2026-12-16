@@ -47,6 +47,18 @@ editing across many systems at once.
   every system, or only to the ones missing them. The tab polls every 2 s
   only while it is open and visible. Runs not heard from for
   `SYSHEALTH_FTST_RETENTION_DAYS` (7) are deleted.
+* **Agents**: start a coding agent on a system in its own tmux session, so
+  it keeps running when the page is closed (`tmux attach -t NAME` over SSH
+  works too). *New agent* asks three things: the agent (Claude Code or
+  opencode), the system and the folder. Only if the system is missing
+  something does a setup step appear, with one button per missing piece:
+  install Claude Code or opencode (official installers, no sudo) or sign
+  Claude Code in with a claude.ai account. tmux itself has to be installed by
+  you. Claude Code runs as `claude remote-control`, so its session appears at
+  claude.ai/code and in the Claude app; the row gets an *Open in Claude*
+  link. opencode runs its terminal UI. *Terminal* shows a session's screen
+  live and sends what you type (keys, paste, quick Yes/No for prompts); the
+  screen is only sent while someone has it open. Needs client 0.2.0.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems

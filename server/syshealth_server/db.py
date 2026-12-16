@@ -89,6 +89,8 @@ class DB:
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(systems)")}
         if "session_id" not in cols:
             self.conn.execute("ALTER TABLE systems ADD COLUMN session_id TEXT")
+        if "agents" not in cols:
+            self.conn.execute("ALTER TABLE systems ADD COLUMN agents TEXT")  # tmux sessions + agent tools (JSON)
         self.conn.execute("CREATE INDEX IF NOT EXISTS systems_session ON systems(session_id)")
         self.lock = threading.RLock()
 

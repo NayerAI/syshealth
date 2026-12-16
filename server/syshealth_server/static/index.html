@@ -22,6 +22,7 @@
       <button role="tab" data-view="connections" aria-selected="false">Connections</button>
       <button role="tab" data-view="systems" aria-selected="false">Systems</button>
       <button role="tab" data-view="progress" aria-selected="false">Progress</button>
+      <button role="tab" data-view="agents" aria-selected="false">Agents</button>
     </nav>
     <div class="top-right">
       <button class="btn small session-btn" id="sessionBtn" title="Session, API key and install command"><span class="live-dot" id="liveDot"></span><span id="sessionName">Session</span></button>
@@ -139,6 +140,19 @@
         <div class="runs" id="ftstRuns"></div>
       </div>
       <div id="ftstSystems"></div>
+    </section>
+
+    <!-- ========================================================== Agents -->
+    <section class="view" id="view-agents">
+      <div class="glass sys-toolbar">
+        <span class="muted" id="agentsSummary"></span>
+        <div class="spacer"></div>
+        <label class="faint" style="font-size:12.5px;display:flex;gap:6px;align-items:center"><input type="checkbox" id="agentsAll"> Show other tmux sessions</label>
+        <button class="btn small primary" id="agentNew">New agent</button>
+      </div>
+      <div class="glass card">
+        <div class="agents" id="agentList"></div>
+      </div>
     </section>
   </main>
 

@@ -423,3 +423,58 @@ body.signed-out header.top nav, body.signed-out .top-right, body.signed-out main
 .ftst-card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent), var(--glass-shadow); }
 .pill.update { color: var(--accent); background: rgba(37, 125, 224, .12); }
 @media (max-width: 720px) { .runs { grid-template-columns: 1fr; } }
+
+/* --------------------------------------------------------------- agents */
+dialog.wide { width: min(1080px, calc(100vw - 32px)); }
+.agents { display: grid; gap: 8px; }
+.agent-row { display: grid; grid-template-columns: 84px minmax(0, 1fr) auto auto; gap: 14px; align-items: center;
+  padding: 10px 12px; border-radius: var(--radius-m); background: var(--inset); }
+.agent-row.failed { background: rgba(220,60,61,.07); }
+.agent-main { display: grid; min-width: 0; }
+.agent-main b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-main small { color: var(--text-tertiary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-actions { display: flex; gap: 6px; align-items: center; justify-content: flex-end; }
+.agent-actions .btn.icon { width: 28px; height: 28px; padding: 5px; }
+a.btn { text-decoration: none; }
+.agent-kind { justify-self: start; font-size: 11.5px; font-weight: 650; padding: 3px 9px; border-radius: 999px;
+  background: rgba(20,30,60,.08); color: var(--text-secondary); white-space: nowrap; }
+.agent-kind.claude { background: rgba(217,119,87,.15); color: #a4512f; }
+.agent-kind.opencode { background: rgba(37,125,224,.12); color: #1d5fae; }
+.agent-cards { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.agent-card { appearance: none; font: inherit; color: inherit; text-align: left; display: grid; gap: 8px; align-content: start;
+  padding: 18px; border-radius: var(--radius-l); border: 1.5px solid transparent; background: var(--inset); cursor: pointer; }
+.agent-card:hover { border-color: var(--accent); background: var(--glass-hover); }
+.agent-card b { font-size: 16px; }
+.agent-card .muted { font-size: 13px; }
+.wiz-steps { display: flex; gap: 14px; font-size: 12px; color: var(--text-tertiary); margin-bottom: 12px; font-weight: 600; }
+.wiz-steps .on { color: var(--accent); }
+.wiz-steps .done { color: var(--text-secondary); }
+.wiz-systems { display: grid; gap: 8px; max-height: 300px; overflow: auto; }
+button.choice { appearance: none; font: inherit; color: inherit; width: 100%; }
+button.choice:disabled { opacity: .55; cursor: default; }
+.setup-list { display: grid; gap: 8px; }
+.setup-step { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border-radius: var(--radius-m); background: rgba(251,179,21,.1); font-size: 13px; }
+.setup-step .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warning); flex: none; }
+.setup-step.ok { background: rgba(10,172,35,.08); }
+.setup-step.ok .dot { background: var(--good); }
+.setup-term:not(:empty) { margin-top: 12px; }
+.term-wrap { border-radius: var(--radius-m); overflow: hidden; background: #161a26; }
+.term { margin: 0; padding: 12px 14px; height: min(56vh, 560px); overflow: auto; color: #e6e9f2; background: #161a26;
+  font: 12px/1.35 ui-monospace, "SF Mono", Menlo, Consolas, monospace; white-space: pre; outline: none; }
+.term:focus { box-shadow: inset 0 0 0 2px rgba(90,160,255,.55); }
+.term a { color: #8cc4ff; }
+.term .faint { color: #7c8299; }
+.term-status { display: flex; gap: 12px; align-items: center; padding: 6px 12px; font-size: 12px; color: #9aa1b8; background: #1d2231; }
+.term-live::before { content: ""; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #7c8299; margin-right: 6px; vertical-align: 1px; }
+.term-live.on::before { background: #35d05a; }
+.term-live.ended::before { background: #ef5b5c; }
+.term-keys { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+.term-yn { display: inline-flex; gap: 6px; }
+.term-send { display: flex; gap: 6px; flex: 1; min-width: 220px; }
+.term-send input { flex: 1; min-width: 0; padding: 5px 10px; font-size: 12.5px; }
+@media (max-width: 720px) {
+  .agent-cards { grid-template-columns: 1fr; }
+  .agent-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .agent-row .agent-kind { display: none; }
+  .agent-actions { grid-column: 1 / -1; justify-content: flex-start; }
+}
