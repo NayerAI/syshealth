@@ -5,7 +5,11 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import os
 import re
+import shutil
+import socket
+import subprocess
 from pathlib import Path
 
 KEY_TYPE_RE = re.compile(r"^(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp\d+|sk-[a-z0-9@.-]+|ssh-ed448)")
@@ -72,6 +76,30 @@ def public_keys(ssh_dir: Path) -> list[dict]:
             k["file"] = p.name
             keys.append(k)
     return keys
+
+
+def generate_key(ssh_dir: Path, user: str, uid: int = -1, gid: int = -1) -> tuple[bool, str, str | None]:
+    """Create ~/.ssh/id_ed25519 (no passphrase) unless it exists. Returns (ok, message, public key line)."""
+    key = ssh_dir / "id_ed25519"
+    pub = key.with_suffix(".pub")
+    if pub.exists():
+        return True, f"{pub.name} already exists", pub.read_text().strip()
+    if key.exists():
+        return False, f"{key} exists without {pub.name}; not overwriting it", None
+    tool = shutil.which("ssh-keygen")
+    if not tool:
+        return False, "ssh-keygen is not installed on this system", None
+    if not ssh_dir.exists():
+        ssh_dir.mkdir(mode=0o700)
+    comment = f"{user}@{socket.gethostname()}"
+    r = subprocess.run([tool, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(key)],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        return False, "ssh-keygen failed: " + (r.stderr or r.stdout).strip()[:300], None
+    if os.geteuid() == 0 and uid >= 0:
+        for p in (ssh_dir, key, pub):
+            os.chown(p, uid, gid)
+    return True, f"created {pub.name}", pub.read_text().strip()
 
 
 def authorized_keys(path: Path) -> list[dict]:

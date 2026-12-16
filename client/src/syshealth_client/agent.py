@@ -173,6 +173,7 @@ class Agent:
         self._stop = threading.Event()
         self._file_lock = threading.Lock()
         self._restart = False
+        self._result_data: dict | None = None
 
     # --------------------------------------------------------------- payload
     def snapshot(self) -> dict:
@@ -225,6 +226,12 @@ class Agent:
                 ok, msg = update.upgrade(spec, self.target.home, run_as=self.target.name)
                 self._restart = ok
                 return ok, msg
+            if kind == "ssh_keygen":
+                ok, msg, line = sshkeys.generate_key(self.target.ssh_dir, self.target.name,
+                                                     uid=self.target.uid, gid=self.target.gid)
+                if line:
+                    self._result_data = {"public_key": line}
+                return ok, msg
             if kind == "authorized_key_add":
                 ak = self.target.authorized_keys
                 if not self.target.ssh_dir.exists():
@@ -252,13 +259,14 @@ class Agent:
                 cmds = res.get("commands") or []
                 for cmd in cmds:
                     try:
+                        self._result_data = None
                         ok, msg = self.execute(cmd)
                     except Exception as e:  # report every failure back to the dashboard
                         ok, msg = False, f"{type(e).__name__}: {e}"
                     log.info("command %s %s: %s", cmd.get("id"), cmd.get("kind"), msg)
                     try:
                         self.api.request("POST", f"/api/agent/commands/{cmd['id']}/result",
-                                         {"id": self.id, "ok": ok, "message": msg})
+                                         {"id": self.id, "ok": ok, "message": msg, "data": self._result_data})
                     except Exception as e:
                         log.warning("could not report command result: %s", e)
                     if self._restart:

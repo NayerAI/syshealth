@@ -318,6 +318,7 @@ class CommandResult(BaseModel):
     id: str
     ok: bool
     message: str = ""
+    data: Optional[dict] = None
 
 
 @app.post("/api/agent/commands/{cid}/result")
@@ -326,6 +327,15 @@ def agent_command_result(cid: int, res: CommandResult, x_syshealth_key: Optional
     db.x("UPDATE commands SET status=?, result=?, updated=? WHERE id=? AND system_id=? "
          "AND system_id IN (SELECT id FROM systems WHERE session_id=?)",
          ("done" if res.ok else "failed", res.message[:2000], time.time(), cid, res.id, sid))
+    cmd = db.one("SELECT kind, payload FROM commands WHERE id=? AND system_id=?", (cid, res.id))
+    if cmd and cmd["kind"] == "ssh_keygen":
+        p = _loads(cmd["payload"], {})
+        line = ((res.data or {}).get("public_key") or "").strip()
+        for target in p.get("then_connect") or []:
+            if not res.ok or not line:
+                continue
+            if db.one("SELECT 1 FROM systems WHERE id=? AND session_id=?", (target, sid)):
+                queue(target, "authorized_key_add", {"key": line, "source": res.id})
     return {"ok": True}
 
 
@@ -532,6 +542,10 @@ def graph(sid: str = Depends(current_session)):
                 edges.append({"source": a["row"]["id"], "target": b["row"]["id"],
                               "keys": [_key_brief(k) for k in shared]})
     pending = []
+    for r in db.q("SELECT id, system_id, payload FROM commands WHERE kind='ssh_keygen' AND status IN ('pending','sent') "
+                  "AND system_id IN (SELECT id FROM systems WHERE session_id=?)", (sid,)):
+        for t in _loads(r["payload"], {}).get("then_connect") or []:
+            pending.append({"id": r["id"], "op": "add", "source": r["system_id"], "target": t})
     for r in db.q("SELECT id, system_id, kind, payload, status FROM commands "
                   "WHERE kind IN ('authorized_key_add','authorized_key_remove') AND status IN ('pending','sent') "
                   "AND system_id IN (SELECT id FROM systems WHERE session_id=?)", (sid,)):
@@ -554,6 +568,7 @@ class ConnectionIn(BaseModel):
     source: str
     target: str
     fingerprint: Optional[str] = None
+    generate_key: bool = False  # source has no key: create one first, then connect
 
 
 @app.post("/api/connections")
@@ -563,8 +578,15 @@ def add_connection(c: ConnectionIn, sid: str = Depends(current_session)):
     src = _system_or_404(c.source, sid)
     _system_or_404(c.target, sid)
     keys = (_loads(src["ssh"], {}) or {}).get("public_keys") or []
+    if not keys and c.generate_key:
+        if _vtuple(src["client_version"]) < KEYGEN_SINCE:
+            raise HTTPException(400, f"{_name(src)} runs client {src['client_version']}; update it to "
+                                     f"{'.'.join(map(str, KEYGEN_SINCE))} or newer to generate keys")
+        cid = queue(c.source, "ssh_keygen", {"then_connect": [c.target]})
+        return {"ok": True, "command": cid, "generating": True}
     if not keys:
-        raise HTTPException(400, f"{_name(src)} has no SSH public key in ~/.ssh/*.pub")
+        return JSONResponse({"detail": "no_key", "name": _name(src),
+                             "can_generate": _vtuple(src["client_version"]) >= KEYGEN_SINCE}, status_code=409)
     if c.fingerprint:
         keys = [k for k in keys if k.get("fingerprint") == c.fingerprint]
         if not keys:
@@ -655,7 +677,8 @@ def env_op(op: EnvOp, sid: str = Depends(current_session)):
 PYPI_JSON = "https://pypi.org/pypi/syshealth-client/json"
 GITHUB_INIT = "https://raw.githubusercontent.com/NayerAI/syshealth/main/client/src/syshealth_client/__init__.py"
 GITHUB_SPEC = "syshealth-client @ https://github.com/NayerAI/syshealth/archive/refs/heads/main.tar.gz#subdirectory=client"
-SELF_UPDATE_SINCE = (0, 1, 2)  # first client version that understands "self_update"
+SELF_UPDATE_SINCE = (0, 1, 2)
+KEYGEN_SINCE = (0, 1, 3)  # first client version that can run ssh-keygen  # first client version that understands "self_update"
 _latest: dict = {"at": 0.0}
 _latest_lock = threading.Lock()
 

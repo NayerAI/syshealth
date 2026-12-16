@@ -593,13 +593,26 @@ const graph = {
 };
 const trunc = (s, n) => (s && s.length > n ? s.slice(0, n - 1) + "…" : s || "");
 
-async function connectSystems(sourceId, targetId, fingerprint) {
+function keygenDialog(src, tgt) {
+  const sys = state.systems.find((s) => s.id === src.id);
+  const ok = sys && vcmp(sys.client_version, "0.1.3") >= 0;
+  dlg.open(`<h2>${esc(src.name)} has no SSH key</h2>
+    <div class="muted">To let ${esc(src.name)} SSH into ${esc(tgt?.name)}, it needs a key pair.</div>
+    <div class="body">${ok
+      ? `<div>Generate a new <span class="mono">ed25519</span> key without a passphrase as <span class="mono">~/.ssh/id_ed25519</span> on ${esc(src.name)}, then add its public key to ${esc(tgt?.name)}'s <span class="mono">authorized_keys</span>. The private key never leaves ${esc(src.name)}.</div>`
+      : `<div style="color:var(--warning-text)">${esc(src.name)} runs client ${esc(sys?.client_version || "?")}, which can't generate keys. Update it to 0.1.3 or newer first (Systems tab, "Update clients").</div>`}
+    </div>
+    <div class="foot"><button class="btn" data-close>Cancel</button>${ok ? `<button class="btn primary" id="genKey">Generate key and connect</button>` : ""}</div>`,
+  (root) => $("#genKey", root)?.addEventListener("click", () => { dlg.close(); connectSystems(src.id, tgt.id, undefined, { generate: true }); }));
+}
+
+async function connectSystems(sourceId, targetId, fingerprint, opts = {}) {
   const src = state.graph?.nodes.find((n) => n.id === sourceId);
   const tgt = state.graph?.nodes.find((n) => n.id === targetId);
   if (state.graph?.edges.some((e) => e.source === sourceId && e.target === targetId)) {
     toast(`${src?.name} can already SSH into ${tgt?.name}.`); return;
   }
-  if (src && !src.keys.length) { toast(`${src.name} has no SSH public key (~/.ssh/*.pub). Create one with ssh-keygen first.`, "error"); return; }
+  if (src && !src.keys.length && !opts.generate) { keygenDialog(src, tgt); return; }
   if (!fingerprint && src && src.keys.length > 1) {
     let pick = src.keys[0].fingerprint;
     dlg.open(`<h2>Choose a key</h2><div class="muted">${esc(src.name)} has ${src.keys.length} public keys. Which one should ${esc(tgt?.name)} accept?</div>
@@ -617,10 +630,13 @@ async function connectSystems(sourceId, targetId, fingerprint) {
     return;
   }
   try {
-    await api("POST", "/api/connections", { source: sourceId, target: targetId, fingerprint });
-    toast(`Adding ${src?.name}'s key to ${tgt?.name}. It applies within seconds while ${tgt?.name} is up.`);
+    const r = await api("POST", "/api/connections", { source: sourceId, target: targetId, fingerprint, generate_key: !!opts.generate });
+    toast(r.generating
+      ? `Generating a key on ${src?.name}, then adding it to ${tgt?.name}. Takes a few seconds while both are up.`
+      : `Adding ${src?.name}'s key to ${tgt?.name}. It applies within seconds while ${tgt?.name} is up.`);
   } catch (e) {
     if (e.status === 409 && e.data?.keys) { src.keys = e.data.keys; return connectSystems(sourceId, targetId); }
+    if (e.status === 409 && e.data?.detail === "no_key") { keygenDialog(src || { id: sourceId, name: e.data.name }, tgt); return; }
     toast(e.message, "error");
   }
   refreshNow(); setTimeout(refreshNow, 6000);
@@ -877,6 +893,7 @@ function describeCmd(c) {
   switch (c.kind) {
     case "env_set": return `Set <span class="mono">${esc(p.name)}</span>`;
     case "env_delete": return `Delete <span class="mono">${esc(p.name)}</span>`;
+    case "ssh_keygen": return `Generate SSH key`;
     case "self_update": return `Update client to ${esc(p.version)}`;
     case "env_rename": return `Rename <span class="mono">${esc(p.name)}</span> to <span class="mono">${esc(p.new_name)}</span>`;
     case "authorized_key_add": return `Authorize key from ${esc(graph.name(p.source))}`;
