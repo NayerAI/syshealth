@@ -21,7 +21,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import __version__, agents, bashrc, sshkeys, update
+from . import __version__, agents, bashrc, slurm, sshkeys, update
 from .metrics import Collector
 
 log = logging.getLogger("syshealth")
@@ -175,6 +175,11 @@ class Agent:
         self._restart = False
         self._result_data: dict | None = None
         self.agents = agents.Agents(target, state_dir(target), self._bashrc_env)
+        self.slurm = slurm.Slurm(target.name, self.agents.run, self._login_path)
+
+    def _login_path(self) -> str:
+        r = self.agents.run(["bash", "-lc", 'printf %s "$PATH"'], timeout=20)
+        return r.stdout if r.returncode == 0 else ""
 
     def _bashrc_env(self) -> dict:
         try:
@@ -203,6 +208,7 @@ class Agent:
             "env": bashrc.env_vars(content),
             "bashrc_exists": self.target.bashrc.exists(),
             "agents": self.agents.report(),
+            "slurm": self.slurm.report(),
         }
 
     # -------------------------------------------------------------- commands
@@ -217,6 +223,11 @@ class Agent:
             return ok, msg
         if kind == "agent_stop":
             return self.agents.stop(p.get("name", ""))
+        if kind == "slurm_refresh":
+            if not self.slurm.find():
+                return False, "Slurm was not found on this system"
+            self.slurm.refresh(force=True)
+            return True, "Slurm data refreshed"
         if kind == "agent_watch":
             return True, self.agents.watch(p.get("name", ""), self._post_screen)
         with self._file_lock:

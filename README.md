@@ -59,6 +59,17 @@ editing across many systems at once.
   link. opencode runs its terminal UI. *Terminal* shows a session's screen
   live and sends what you type (keys, paste, quick Yes/No for prompts); the
   screen is only sent while someone has it open. Needs client 0.2.0.
+* **Clusters**: when the client finds Slurm (`squeue` on the PATH, in a
+  login shell's PATH or in a usual Slurm directory) it reports the user's
+  jobs, and the Clusters tab shows them per cluster: running jobs with
+  elapsed time against the limit and node list, pending jobs with reason and
+  expected start (array tasks counted), fair share from `sshare` (the
+  "quota"), jobs that ended in the last 24 h from `sacct`, and the
+  partitions' busy/idle nodes and CPUs from `sinfo`. Login nodes of the same
+  cluster are merged. Only read-only commands run, as the user, in the
+  background: `squeue -u USER` every 30 s, `sshare`/`sinfo` every 2 min,
+  `sacct` every 5 min; *Refresh* asks for all of it right away. Needs
+  client 0.3.0.
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems

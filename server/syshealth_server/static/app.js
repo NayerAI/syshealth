@@ -907,6 +907,7 @@ function describeCmd(c) {
     case "self_update": return `Update client to ${esc(p.version)}`;
     case "agent_launch": return `Start ${esc(AGENT_INFO[p.kind]?.label || p.kind)} in <span class="mono">${esc(p.name)}</span>`;
     case "agent_stop": return `Stop <span class="mono">${esc(p.name)}</span>`;
+    case "slurm_refresh": return `Refresh Slurm data`;
     case "env_rename": return `Rename <span class="mono">${esc(p.name)}</span> to <span class="mono">${esc(p.new_name)}</span>`;
     case "authorized_key_add": return `Authorize key from ${esc(graph.name(p.source))}`;
     case "authorized_key_remove": return `Remove key of ${esc(graph.name(p.source))}`;
@@ -1644,6 +1645,205 @@ function initAgents() {
   });
 }
 
+// ================================================================ clusters
+// Slurm clusters: the user's running and pending jobs, fair share, partitions
+// and jobs that ended in the last 24 h, as reported by clients that found
+// squeue. Polled every 10 s only while this tab is shown and visible.
+const CLUSTERS_POLL_MS = 10000;
+const clusters = {
+  data: null, fetchedAt: 0, timer: null, busy: false, failures: 0,
+  open: new Set(JSON.parse(localStorage.getItem("syshealth.clusterOpen") || "[]")),
+};
+const JOB_STATE = {
+  R: ["up", "Running"], PD: ["pending", "Pending"], CG: ["warning", "Completing"], CF: ["pending", "Configuring"],
+  S: ["warning", "Suspended"], ST: ["warning", "Stopped"], RQ: ["pending", "Requeued"], RH: ["pending", "Requeue held"],
+  RS: ["pending", "Resizing"], SI: ["pending", "Signaling"], SO: ["pending", "Staging out"],
+};
+const ENDED_STATE = { COMPLETED: "up", FAILED: "critical", TIMEOUT: "warning", CANCELLED: "warning", NODE_FAIL: "critical",
+  OUT_OF_MEMORY: "critical", PREEMPTED: "warning", BOOT_FAIL: "critical", DEADLINE: "warning" };
+
+function slurmClock(s) {
+  if (s == null || !isFinite(s)) return "–";
+  s = Math.max(0, Math.round(s));
+  const d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const hms = `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+  return d ? `${d}-${hms.padStart(8, "0")}` : hms;
+}
+function inFuture(ts, now) {
+  if (!ts) return "";
+  const dt = ts - now;
+  return dt > 60 ? `in ${fmtDur(dt)}` : dt > -60 ? "now" : `${fmtDur(-dt)} ago`;
+}
+const fairLevel = (f) => (f == null ? "" : f < 0.1 ? "crit" : f < 0.3 ? "warn" : "");
+const shortReason = (r) => (r || "").replace(/^Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions$/, "Nodes busy or reserved (higher-priority partitions)");
+
+function jobStatePill(j) {
+  const [cls, label] = JOB_STATE[j.state] || ["pending", j.state_long || j.state];
+  return `<span class="pill ${cls}">${cls === "up" ? ICON.up : ""}${esc(label)}</span>`;
+}
+
+function clusterHTML(c, now) {
+  const d = c.data || {};
+  const age = d.jobs_at ? now - d.jobs_at : null;
+  const jobs = d.jobs || [];
+  const running = jobs.filter((j) => j.state !== "PD");
+  const pending = jobs.filter((j) => j.state === "PD");
+  const sum = (list, f) => list.reduce((a, j) => a + (f(j) || 0), 0);
+  const runCpus = sum(running, (j) => j.cpus), runNodes = sum(running, (j) => j.nodes);
+  const pendTasks = sum(pending, (j) => j.array_tasks || 1);
+  const nextStart = pending.map((j) => j.start).filter((t) => t && t > now - 60).sort((a, b) => a - b)[0];
+  const shares = d.fairshare || [];
+  const fair = shares.length ? shares[shares.length - 1] : null;
+  const src = c.systems.find((s) => s.id === c.source) || c.systems[0];
+  const refreshing = c.systems.some((s) => s.refreshing);
+  const stale = src?.status !== "up" || age == null || age > 300;
+  const errs = Object.entries(d.errors || {});
+  const drift = d.jobs_at ? Math.max(0, now - d.jobs_at) : 0;  // elapsed keeps going since the squeue call
+
+  const tiles = `<div class="tiles cluster-tiles">
+    <div class="tile inset-tile"><div class="label">Running</div><div class="value">${running.length}</div>
+      <div class="sub">${running.length ? `${fmtNum(runCpus)} CPUs on ${fmtNum(runNodes)} node${runNodes === 1 ? "" : "s"}` : "no jobs running"}</div></div>
+    <div class="tile inset-tile"><div class="label">Pending</div><div class="value">${pendTasks}</div>
+      <div class="sub">${pending.length ? `${pending.length} line${pending.length === 1 ? "" : "s"} in the queue${pendTasks !== pending.length ? " (array tasks counted)" : ""}` : "nothing waiting"}</div></div>
+    <div class="tile inset-tile"><div class="label">Next expected start</div><div class="value small-value">${nextStart ? esc(inFuture(nextStart, now)) : "–"}</div>
+      <div class="sub">${nextStart ? esc(fmtTime(nextStart, true)) : pending.length ? "Slurm has no estimate yet" : "no pending jobs"}</div></div>
+    <div class="tile inset-tile" title="sshare FairShare: 1 = you have used nothing, 0.5 = exactly your share, near 0 = far over your share. Lower means lower priority for new jobs.">
+      <div class="label">Fair share</div>
+      <div class="value" style="color:${fairLevel(fair?.fairshare) === "crit" ? "var(--critical-text)" : fairLevel(fair?.fairshare) === "warn" ? "var(--warning-text)" : "inherit"}">${fair?.fairshare != null ? fair.fairshare.toFixed(3) : "–"}</div>
+      <div class="bar ${fairLevel(fair?.fairshare)}" style="margin-top:6px"><span style="width:${fair?.fairshare != null ? (Math.min(1, fair.fairshare) * 100).toFixed(1) : 0}%"></span></div>
+      <div class="sub">${fair ? `account <span class="mono">${esc(fair.account)}</span>${fair.effective_usage != null ? ` · usage ${(fair.effective_usage * 100).toFixed(1)}% of ${(fair.norm_shares * 100).toFixed(1)}% share` : ""}` : d.errors?.sshare ? "sshare failed" : "not reported yet"}</div></div>
+  </div>`;
+
+  const runTable = running.length ? `<div class="tbl"><table class="t jobs"><thead><tr><th>Job</th><th>Name</th><th>Partition</th><th>State</th>
+      <th class="num">Elapsed</th><th class="num">Limit</th><th class="num">Nodes</th><th class="num">CPUs</th><th>GRES</th><th>Node list</th><th class="num">Started</th></tr></thead><tbody>
+    ${running.map((j) => {
+      const el = j.elapsed != null ? j.elapsed + (j.state === "R" ? drift : 0) : null;
+      const frac = el != null && j.limit ? Math.min(1, el / j.limit) : null;
+      return `<tr><td class="mono">${esc(j.id)}</td><td class="cmd" title="${esc(j.name)}">${esc(j.name)}</td><td>${esc(j.partition)}</td><td>${jobStatePill(j)}</td>
+        <td class="num">${slurmClock(el)}${frac != null ? `<span class="bar ${level(frac * 100, 80, 95)}" title="${(frac * 100).toFixed(0)}% of the time limit"><span style="width:${(frac * 100).toFixed(1)}%"></span></span>` : ""}</td>
+        <td class="num">${j.limit != null ? slurmClock(j.limit) : esc(j.limit_raw || "–")}</td><td class="num">${fmtNum(j.nodes)}</td><td class="num">${fmtNum(j.cpus)}</td>
+        <td class="mono faint">${esc((j.tres || "").replace(/gres\//g, "")) || "–"}</td><td class="mono cmd" title="${esc(j.nodelist)}">${esc(j.nodelist)}</td>
+        <td class="num" title="${j.start ? esc(new Date(j.start * 1000).toLocaleString()) : ""}">${j.start ? esc(fmtTime(j.start, now - j.start > 20 * 3600)) : "–"}</td></tr>`;
+    }).join("")}</tbody></table></div>` : `<div class="empty">No jobs running.</div>`;
+
+  const pendTable = pending.length ? `<div class="tbl"><table class="t jobs"><thead><tr><th>Job</th><th>Name</th><th>Partition</th><th class="num">Tasks</th>
+      <th class="num">Nodes</th><th class="num">CPUs</th><th class="num">Limit</th><th>Reason</th><th class="num">Expected start</th></tr></thead><tbody>
+    ${pending.map((j) => `<tr><td class="mono">${esc(j.id)}</td><td class="cmd" title="${esc(j.name)}">${esc(j.name)}</td><td>${esc(j.partition)}</td>
+        <td class="num">${fmtNum(j.array_tasks || 1)}</td><td class="num">${fmtNum(j.nodes)}</td><td class="num">${fmtNum(j.cpus)}</td>
+        <td class="num">${j.limit != null ? slurmClock(j.limit) : esc(j.limit_raw || "–")}</td>
+        <td class="reason" title="${esc(j.reason)}">${esc(shortReason(j.reason))}</td>
+        <td class="num" title="${j.start ? esc(new Date(j.start * 1000).toLocaleString()) : "Slurm has no estimate yet"}">${j.start ? `${esc(fmtTime(j.start, true))} <span class="faint">${esc(inFuture(j.start, now))}</span>` : "–"}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">Nothing waiting in the queue.</div>`;
+
+  const parts = d.partitions || [];
+  const partTable = parts.length ? `<div class="tbl"><table class="t"><thead><tr><th>Partition</th><th>State</th><th class="num">Time limit</th>
+      <th class="num">Nodes busy / idle / other</th><th class="num">CPUs in use</th><th>GRES</th></tr></thead><tbody>
+    ${parts.map((p) => {
+      const [ca, , co, ct] = p.cpus, pct = ct ? (ca / ct) * 100 : null;
+      return `<tr><td><b>${esc(p.name)}</b>${p.default ? ` <span class="chip">default</span>` : ""}</td>
+        <td>${p.avail === "up" ? `<span class="pill up">${ICON.up}up</span>` : `<span class="pill down">${esc(p.avail)}</span>`}</td>
+        <td class="num">${p.limit != null ? slurmClock(p.limit) : esc(p.limit_raw)}</td>
+        <td class="num">${p.nodes[0]} / ${p.nodes[1]} / ${p.nodes[2]} <span class="faint">of ${p.nodes[3]}</span></td>
+        <td class="num">${fmtNum(ca)} <span class="faint">of ${fmtNum(ct - co)}</span><span class="bar ${level(pct, 85, 97)}"><span style="width:${(pct || 0).toFixed(1)}%"></span></span></td>
+        <td class="mono faint">${esc(p.gres.join(", ")) || "–"}</td></tr>`;
+    }).join("")}</tbody></table></div>` : `<div class="empty">${d.errors?.sinfo ? "sinfo failed." : "Not reported yet."}</div>`;
+
+  const recent = d.recent || [];
+  const recentTable = recent.length ? `<div class="tbl"><table class="t"><thead><tr><th>Job</th><th>Name</th><th>Partition</th><th>State</th><th>Exit code</th>
+      <th class="num">Elapsed</th><th class="num">CPUs</th><th class="num">Ended</th></tr></thead><tbody>
+    ${recent.map((j) => `<tr><td class="mono">${esc(j.id)}</td><td class="cmd" title="${esc(j.name)}">${esc(j.name)}</td><td>${esc(j.partition)}</td>
+        <td><span class="pill ${ENDED_STATE[j.state] || "pending"}">${esc(j.state.toLowerCase().replace(/_/g, " "))}</span></td>
+        <td class="mono">${esc(j.exit_code)}</td><td class="num">${slurmClock(j.elapsed)}</td><td class="num">${fmtNum(j.cpus)}</td>
+        <td class="num">${j.end ? esc(fmtTime(j.end, now - j.end > 20 * 3600)) : "–"}</td></tr>`).join("")}
+    </tbody></table></div>` : `<div class="empty">${d.errors?.sacct ? "Job accounting (sacct) is not available on this cluster." : d.recent ? "No jobs ended in the last 24 hours." : "Not reported yet."}</div>`;
+
+  const failed = recent.filter((j) => ENDED_STATE[j.state] === "critical").length;
+  const section = (key, title, count, body) => {
+    const id = `${c.name}|${key}`;
+    return `<details class="cl-sec" data-key="${esc(id)}"${clusters.open.has(id) ? " open" : ""}><summary>${ICON.chev}<h3>${title}</h3><span class="muted">${count}</span></summary>${body}</details>`;
+  };
+  return `<div class="glass card cluster">
+    <div class="section-head">
+      <h2>${esc(c.name)}</h2><span class="muted">as <span class="mono">${esc(c.user)}</span></span>
+      ${stale ? `<span class="pill warning">${ICON.warning}${src?.status !== "up" ? `${esc(src?.name || "system")} is down` : "Stale"}</span>` : ""}
+      <div class="spacer"></div>
+      <span class="faint" style="font-size:12.5px">via ${c.systems.map((s) => esc(s.name)).join(", ")} · ${d.jobs_at ? `squeue ${esc(agoCoarse(d.jobs_at))}` : "waiting for first report"}</span>
+      <button class="btn small" data-refresh="${esc(c.source)}" ${refreshing || src?.status !== "up" ? "disabled" : ""}>${refreshing ? "Refreshing…" : "Refresh"}</button>
+    </div>
+    ${errs.length ? `<div class="chips" style="margin:-4px 0 12px">${errs.map(([k, v]) => `<span class="chip ${k === "sacct" ? "" : "warning"}" title="${esc(v)}"><span class="mono">${esc(k)}</span>: ${esc(trunc(v, 90))}</span>`).join("")}</div>` : ""}
+    ${tiles}
+    <div class="section-head" style="margin-top:6px"><h3 style="margin:0">Running</h3><span class="muted">${running.length}</span></div>
+    ${runTable}
+    <div class="section-head" style="margin-top:18px"><h3 style="margin:0">Pending</h3><span class="muted">${pending.length}</span></div>
+    ${pendTable}
+    ${d.jobs_truncated ? `<div class="faint" style="font-size:12px;margin-top:6px">Showing the first ${jobs.length} of ${d.jobs_truncated} queue lines.</div>` : ""}
+    ${section("recent", "Ended in the last 24 h", `${recent.length}${failed ? ` · <span style="color:var(--critical-text)">${failed} failed</span>` : ""}`, recentTable)}
+    ${section("partitions", "Partitions", parts.length, partTable)}
+    ${shares.length > 1 ? section("shares", "Fair share by account", shares.length, `<div class="tbl"><table class="t"><thead><tr><th>Account</th><th class="num">Fair share</th><th class="num">Effective usage</th><th class="num">Normalized share</th><th class="num">Raw usage</th></tr></thead><tbody>
+      ${shares.map((r) => `<tr><td class="mono">${esc(r.account)}</td><td class="num">${r.fairshare != null ? r.fairshare.toFixed(6) : "–"}</td><td class="num">${r.effective_usage != null ? (r.effective_usage * 100).toFixed(2) + "%" : "–"}</td><td class="num">${r.norm_shares != null ? (r.norm_shares * 100).toFixed(2) + "%" : "–"}</td><td class="num">${fmtNum(r.raw_usage)}</td></tr>`).join("")}</tbody></table></div>`) : ""}
+  </div>`;
+}
+
+function renderClusters() {
+  const d = clusters.data;
+  const root = $("#clusterList");
+  if (!d) { setHTML(root, `<div class="glass card empty">Loading…</div>`); return; }
+  const now = d.now + (Date.now() - clusters.fetchedAt) / 1000;
+  const notes = [];
+  if (d.old_clients.length) {
+    notes.push(`${d.old_clients.length === 1 ? `${esc(d.old_clients[0].name)} runs` : `${d.old_clients.length} systems run`} a client older than ${esc(d.since)}, which can't report Slurm.
+      <a href="#systems" data-goto="systems">Update clients</a> in the Systems tab to see their clusters.`);
+  }
+  setHTML($("#clustersNote"), notes.map((n) => `<div class="glass card note">${ICON.warning}<div>${n}</div></div>`).join(""));
+  const nJobs = d.clusters.reduce((a, c) => a + (c.data?.jobs?.length || 0), 0);
+  $("#clustersSummary").textContent = d.clusters.length
+    ? `${d.clusters.length} cluster${d.clusters.length === 1 ? "" : "s"} · ${nJobs} queue line${nJobs === 1 ? "" : "s"}${d.without_slurm ? ` · ${d.without_slurm} system${d.without_slurm === 1 ? "" : "s"} without Slurm` : ""}`
+    : "";
+  setHTML(root, d.clusters.length ? d.clusters.map((c) => clusterHTML(c, now)).join("")
+    : `<div class="glass card empty">No Slurm clusters yet. A system shows up here when its client (${esc(d.since)} or newer) finds <span class="mono">squeue</span>, for example on a cluster's login node.</div>`);
+}
+
+async function pollClusters() {
+  clearTimeout(clusters.timer); clusters.timer = null;
+  if (state.view !== "clusters" || document.hidden || !session.key) return;
+  if (!clusters.busy) {
+    clusters.busy = true;
+    try {
+      clusters.data = await api("GET", "/api/clusters");
+      clusters.fetchedAt = Date.now(); clusters.failures = 0;
+      if (!dlg.isOpen) renderClusters();
+    } catch (e) {
+      clusters.failures++;
+    } finally { clusters.busy = false; }
+  }
+  if (state.view === "clusters" && !document.hidden) {
+    clusters.timer = setTimeout(pollClusters, clusters.failures ? Math.min(60000, CLUSTERS_POLL_MS * 2 ** clusters.failures) : CLUSTERS_POLL_MS);
+  }
+}
+
+function initClusters() {
+  const root = $("#clusterList");
+  root.addEventListener("toggle", (e) => {
+    const k = e.target.dataset?.key;
+    if (!k) return;
+    if (e.target.open) clusters.open.add(k); else clusters.open.delete(k);
+    localStorage.setItem("syshealth.clusterOpen", JSON.stringify([...clusters.open]));
+    // keep the cached HTML in step with what the user opened, so the next poll doesn't undo it
+    root.__html = null;
+  }, true);
+  root.addEventListener("click", async (e) => {
+    const b = e.target.closest("[data-refresh]");
+    if (!b) return;
+    b.disabled = true; b.textContent = "Refreshing…";
+    try { await api("POST", "/api/clusters/refresh", { system: b.dataset.refresh }); } catch (err) { toast(err.message, "error"); }
+    setTimeout(pollClusters, 1500); setTimeout(pollClusters, 5000); setTimeout(pollClusters, 12000);
+  });
+  $("#clustersNote").addEventListener("click", (e) => {
+    const a = e.target.closest("[data-goto]");
+    if (a) { e.preventDefault(); switchView(a.dataset.goto); }
+  });
+}
+
 // ================================================================ routing
 function switchView(v) {
   state.view = v;
@@ -1655,6 +1855,7 @@ function switchView(v) {
   refresh(true);
   if (v === "progress") { renderProgress(); pollProgress(); }
   if (v === "agents") { renderAgents(); pollAgents(); }
+  if (v === "clusters") { renderClusters(); pollClusters(); }
 }
 
 let refreshing = false;
@@ -1692,6 +1893,7 @@ function showWelcome(msg) {
 }
 function resetState() {
   Object.assign(agents, { data: null, firstLoad: true }); agents.seenCmds.clear(); $("#agentList").innerHTML = ""; $("#agentList").__html = null;
+  clusters.data = null; $("#clusterList").innerHTML = ""; $("#clusterList").__html = null;
   Object.assign(ftst, { data: null, selected: null }); ftst.runEls.clear(); $("#ftstRuns").innerHTML = ""; $("#ftstRuns").__html = null;
   Object.assign(state, { systems: [], graph: null, open: new Set(), selected: new Set(), details: new Map() });
   Object.assign(graph, { nodes: [], edges: [], pending: [], pos: {}, _sig: null, _loadedOnce: false });
@@ -1705,7 +1907,7 @@ async function enter() {
   $("#welcome").hidden = true;
   $("#sessionName").textContent = session.info.name;
   const v = location.hash.slice(1);
-  switchView(["dashboard", "connections", "systems", "progress", "agents"].includes(v) ? v : "dashboard");
+  switchView(["dashboard", "connections", "systems", "progress", "agents", "clusters"].includes(v) ? v : "dashboard");
 }
 function signOut(msg) {
   session.key = ""; session.info = null;
@@ -1782,13 +1984,14 @@ function init() {
   // Nothing runs while the tab is in the background.
   document.addEventListener("visibilitychange", () => {
     document.body.classList.toggle("tab-hidden", document.hidden);
-    if (!document.hidden) { refresh(true); pollProgress(); pollAgents(); }
+    if (!document.hidden) { refresh(true); pollProgress(); pollAgents(); pollClusters(); }
   });
   $("#sessionBtn").addEventListener("click", sessionDialog);
   setupSegmented($("#tabs"), (b) => switchView(b.dataset.view));
   graph.init();
   initProgress();
   initAgents();
+  initClusters();
   $("#sysFilter").addEventListener("input", renderSystems);
   $("#selAll").addEventListener("change", (e) => {
     state.selected = e.target.checked ? new Set(state.systems.map((s) => s.id)) : new Set();

@@ -478,3 +478,27 @@ button.choice:disabled { opacity: .55; cursor: default; }
   .agent-row .agent-kind { display: none; }
   .agent-actions { grid-column: 1 / -1; justify-content: flex-start; }
 }
+
+/* ------------------------------------------------------------- clusters */
+/* One glass card per Slurm cluster; tiles and tables inside are flat. */
+.clusters { display: grid; gap: 16px; }
+.cluster { min-width: 0; }
+.cluster .section-head h2 { font-size: 18px; }
+.cluster-tiles { gap: 12px; margin-bottom: 18px; }
+.inset-tile { background: var(--inset); border-radius: var(--radius-l); padding: 14px 16px; min-width: 0; }
+.inset-tile .value { font-size: 28px; }
+.inset-tile .value.small-value { font-size: 22px; padding-top: 5px; }
+.cluster .jobs { margin-bottom: 4px; }
+.cluster .tbl { overflow-x: auto; }
+.cluster table.t td.cmd { max-width: 220px; }
+.cluster table.t td.reason { max-width: 320px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); }
+.cluster table.t td.num .bar { width: 60px; }
+.cluster .empty { padding: 12px 6px; text-align: left; }
+.cl-sec { margin-top: 16px; border-top: 1px solid var(--hairline); padding-top: 12px; }
+.cl-sec > summary { list-style: none; display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+.cl-sec > summary::-webkit-details-marker { display: none; }
+.cl-sec > summary h3 { margin: 0; }
+.cl-sec[open] > summary { margin-bottom: 10px; }
+.cl-sec[open] > summary .chev { transform: rotate(90deg); }
+.note { display: flex; gap: 10px; align-items: flex-start; padding: 12px 16px; margin-bottom: 14px; font-size: 13px; }
+.note svg { flex: none; width: 18px; height: 18px; color: var(--warning); margin-top: 1px; }
