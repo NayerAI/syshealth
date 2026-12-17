@@ -23,6 +23,7 @@
       <button role="tab" data-view="systems" aria-selected="false">Systems</button>
       <button role="tab" data-view="progress" aria-selected="false">Progress</button>
       <button role="tab" data-view="agents" aria-selected="false">Agents</button>
+      <button role="tab" data-view="clusters" aria-selected="false">Clusters</button>
     </nav>
     <div class="top-right">
       <button class="btn small session-btn" id="sessionBtn" title="Session, API key and install command"><span class="live-dot" id="liveDot"></span><span id="sessionName">Session</span></button>
@@ -153,6 +154,17 @@
       <div class="glass card">
         <div class="agents" id="agentList"></div>
       </div>
+    </section>
+
+    <!-- ======================================================== Clusters -->
+    <section class="view" id="view-clusters">
+      <div class="glass sys-toolbar">
+        <span class="muted" id="clustersSummary"></span>
+        <div class="spacer"></div>
+        <span class="faint" style="font-size:12.5px">Jobs every 30 s, fair share and partitions every 2 min</span>
+      </div>
+      <div id="clustersNote"></div>
+      <div class="clusters" id="clusterList"></div>
     </section>
   </main>
 

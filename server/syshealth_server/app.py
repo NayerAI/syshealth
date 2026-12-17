@@ -221,6 +221,7 @@ class Heartbeat(BaseModel):
     env: list = Field(default_factory=list)
     bashrc_exists: Optional[bool] = None
     agents: Optional[dict] = None
+    slurm: Optional[dict] = None
 
 
 @app.post("/api/agent/heartbeat")
@@ -247,14 +248,16 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
         ssh = json.dumps(hb.ssh or {})
         env = json.dumps(hb.env or [])
         agents = json.dumps(hb.agents) if hb.agents is not None else None
+        slurm = json.dumps(hb.slurm) if hb.slurm is not None else None
         if exists:
             c.execute("UPDATE systems SET hostname=?, username=?, client_version=?, last_seen=?, "
-                      "state=?, ssh=?, env=?, agents=? WHERE id=?",
-                      (hostname, hb.username, hb.client_version, now, state, ssh, env, agents, hb.id))
+                      "state=?, ssh=?, env=?, agents=?, slurm=? WHERE id=?",
+                      (hostname, hb.username, hb.client_version, now, state, ssh, env, agents, slurm, hb.id))
         else:
             c.execute("INSERT INTO systems(id, session_id, hostname, username, client_version, first_seen, "
-                      "last_seen, state, ssh, env, agents) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                      (hb.id, sid, hostname, hb.username, hb.client_version, now, now, state, ssh, env, agents))
+                      "last_seen, state, ssh, env, agents, slurm) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (hb.id, sid, hostname, hb.username, hb.client_version, now, now, state, ssh, env, agents,
+                       slurm))
         c.execute("INSERT INTO samples(system_id, ts, cpu, mem, swap, disk, load1, iowait, fd_pct, io_util, "
                   "arc_hit) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                   (hb.id, now, cpu.get("percent"), mem.get("percent"), mem.get("swap_percent"),
@@ -769,6 +772,65 @@ def update_clients(body: UpdateIn, sid: str = Depends(current_session)):
             res = "queued"
         results.append({"id": r["id"], "name": _name(r), "version": r["client_version"], "result": res})
     return {"latest": info["version"], "results": results}
+
+
+# --------------------------------------------------------------- clusters
+# Slurm. A client that finds squeue reports the user's jobs, fair share,
+# partitions and recently ended jobs with every heartbeat. Several systems can
+# be login nodes of one cluster: they are shown as one cluster, with the
+# freshest report.
+SLURM_SINCE = (0, 3, 0)  # first client version that reports Slurm
+
+
+@app.get("/api/clusters")
+def list_clusters(sid: str = Depends(current_session)):
+    now = time.time()
+    rows = db.q("SELECT id, hostname, display_name, username, client_version, last_seen, slurm FROM systems "
+                "WHERE session_id=? ORDER BY COALESCE(display_name, hostname) COLLATE NOCASE", (sid,))
+    refreshing = {r["system_id"] for r in db.q(
+        "SELECT system_id FROM commands WHERE kind='slurm_refresh' AND status IN ('pending','sent') "
+        "AND system_id IN (SELECT id FROM systems WHERE session_id=?)", (sid,))}
+    groups: dict[tuple, dict] = {}
+    old = []
+    without = 0
+    for r in rows:
+        status = _status(r["last_seen"], now)
+        d = _loads(r["slurm"])
+        if not isinstance(d, dict):
+            if _vtuple(r["client_version"]) < SLURM_SINCE:
+                old.append({"id": r["id"], "name": _name(r), "client_version": r["client_version"]})
+            else:
+                without += 1
+            continue
+        key = ((d.get("cluster") or r["hostname"]).lower(), d.get("user") or r["username"] or "")
+        g = groups.setdefault(key, {"name": d.get("cluster") or r["hostname"], "user": key[1], "systems": [],
+                                    "data": None, "source": None, "_rank": None})
+        g["systems"].append({"id": r["id"], "name": _name(r), "status": status, "refreshing": r["id"] in refreshing})
+        rank = (status == "up", d.get("jobs_at") or 0)
+        if g["_rank"] is None or rank > g["_rank"]:
+            g.update(data=d, source=r["id"], _rank=rank)
+    clusters = []
+    for g in sorted(groups.values(), key=lambda g: g["name"].lower()):
+        g.pop("_rank")
+        clusters.append(g)
+    return {"now": now, "since": ".".join(map(str, SLURM_SINCE)), "clusters": clusters,
+            "old_clients": old, "without_slurm": without}
+
+
+class ClusterRefreshIn(BaseModel):
+    system: str
+
+
+@app.post("/api/clusters/refresh")
+def clusters_refresh(body: ClusterRefreshIn, sid: str = Depends(current_session)):
+    row = _system_or_404(body.system, sid)
+    if _vtuple(row["client_version"]) < SLURM_SINCE:
+        raise HTTPException(400, f"{_name(row)} runs client {row['client_version'] or '?'}; update it to "
+                                 f"{'.'.join(map(str, SLURM_SINCE))} or newer for Slurm")
+    if not db.one("SELECT 1 FROM commands WHERE system_id=? AND kind='slurm_refresh' AND status IN ('pending','sent')",
+                  (body.system,)):
+        queue(body.system, "slurm_refresh", {})
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- agents
