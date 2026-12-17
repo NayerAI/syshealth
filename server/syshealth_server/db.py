@@ -71,6 +71,16 @@ CREATE TABLE IF NOT EXISTS ftst_bars (
     updated REAL NOT NULL,
     PRIMARY KEY (session_id, run_id, id)
 );
+CREATE TABLE IF NOT EXISTS cluster_samples (   -- Slurm history per cluster and user (login nodes merged)
+    session_id TEXT NOT NULL,
+    cluster TEXT NOT NULL,
+    user TEXT NOT NULL,
+    ts REAL NOT NULL,
+    fairshare REAL, eff_usage REAL, norm_shares REAL,
+    run_jobs INTEGER, run_cpus INTEGER, run_gpus INTEGER, run_nodes INTEGER,
+    pend_jobs INTEGER, pend_cpus INTEGER, pend_gpus INTEGER
+);
+CREATE INDEX IF NOT EXISTS cluster_samples_key ON cluster_samples(session_id, cluster, user, ts);
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -130,6 +140,7 @@ class DB:
                                   "(SELECT session_id, id FROM ftst_runs WHERE last_seen < ?)", (old,))
                 self.conn.execute("DELETE FROM ftst_runs WHERE last_seen < ?", (old,))
             self.conn.execute("DELETE FROM samples WHERE ts < ?", (cutoff,))
+            self.conn.execute("DELETE FROM cluster_samples WHERE ts < ?", (cutoff,))
             self.conn.execute("DELETE FROM uptime WHERE end < ?", (cutoff,))
             self.conn.execute("DELETE FROM commands WHERE updated < ? AND status IN ('done','failed')",
                               (cutoff,))

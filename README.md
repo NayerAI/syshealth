@@ -65,7 +65,10 @@ editing across many systems at once.
   elapsed time against the limit and node list, pending jobs with reason and
   expected start (array tasks counted), fair share from `sshare` (the
   "quota"), jobs that ended in the last 24 h from `sacct`, and the
-  partitions' busy/idle nodes and CPUs from `sinfo`. Login nodes of the same
+  partitions' busy/idle nodes and CPUs from `sinfo`. A *History* section
+  plots fair share and the CPUs and GPUs you had running and pending over
+  24 h / 7 d / 30 d, with one crosshair across all charts, so you can see
+  how allocation drives fair share down. Login nodes of the same
   cluster are merged. Only read-only commands run, as the user, in the
   background: `squeue -u USER` every 30 s, `sshare`/`sinfo` every 2 min,
   `sacct` every 5 min; *Refresh* asks for all of it right away. Needs

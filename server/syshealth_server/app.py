@@ -272,6 +272,8 @@ def heartbeat(hb: Heartbeat, x_syshealth_key: Optional[str] = Header(None)):
             c.execute("UPDATE uptime SET end=? WHERE id=?", (now, last["id"]))
         else:
             c.execute("INSERT INTO uptime(system_id, start, end) VALUES (?,?,?)", (hb.id, now, now))
+        if isinstance(hb.slurm, dict):
+            _cluster_sample(c, sid, hb.slurm, hostname, hb.username, now)
     return {"ok": True, "interval": INTERVAL}
 
 
@@ -782,6 +784,60 @@ def update_clients(body: UpdateIn, sid: str = Depends(current_session)):
 SLURM_SINCE = (0, 3, 0)  # first client version that reports Slurm
 
 
+CLUSTER_SAMPLE_EVERY = 25.0  # several login nodes of one cluster report the same queue: keep one sample
+_GPU_RE = re.compile(r"gpu(?::[^:,()]+)?:(\d+)")
+
+
+def _cluster_key(d: dict, hostname: str, username: Optional[str]) -> tuple:
+    return ((d.get("cluster") or hostname).lower(), d.get("user") or username or "")
+
+
+def job_gpus(job: dict) -> int:
+    """GPUs of a squeue line: its per-node TRES (``gres/gpu:4``, ``gres/gpu:a100:2``) times its nodes."""
+    per_node = sum(int(n) for n in _GPU_RE.findall(job.get("tres") or ""))
+    return per_node * max(1, int(job.get("nodes") or 1))
+
+
+def _cluster_sample(c, sid: str, d: dict, hostname: str, username: Optional[str], now: float) -> None:
+    jobs = d.get("jobs")
+    if not isinstance(jobs, list):
+        return
+    cluster, user = _cluster_key(d, hostname, username)
+    last = c.execute("SELECT MAX(ts) FROM cluster_samples WHERE session_id=? AND cluster=? AND user=?",
+                     (sid, cluster, user)).fetchone()[0]
+    if last and now - last < CLUSTER_SAMPLE_EVERY:
+        return
+    run = [j for j in jobs if isinstance(j, dict) and j.get("state") != "PD"]
+    pend = [j for j in jobs if isinstance(j, dict) and j.get("state") == "PD"]
+    tasks = lambda j: max(1, int(j.get("array_tasks") or 1))  # noqa: E731
+    shares = d.get("fairshare") or []
+    fs = shares[-1] if shares and isinstance(shares[-1], dict) else {}
+    c.execute("INSERT INTO cluster_samples(session_id, cluster, user, ts, fairshare, eff_usage, norm_shares, run_jobs, "
+              "run_cpus, run_gpus, run_nodes, pend_jobs, pend_cpus, pend_gpus) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (sid, cluster, user, now, fs.get("fairshare"), fs.get("effective_usage"), fs.get("norm_shares"),
+               len(run), sum(int(j.get("cpus") or 0) for j in run), sum(job_gpus(j) for j in run),
+               sum(int(j.get("nodes") or 0) for j in run), sum(tasks(j) for j in pend),
+               sum(int(j.get("cpus") or 0) * tasks(j) for j in pend), sum(job_gpus(j) * tasks(j) for j in pend)))
+
+
+@app.get("/api/clusters/history")
+def clusters_history(cluster: str, user: str, hours: float = Query(24, gt=0, le=24 * 90),
+                     points: int = Query(300, ge=10, le=2000), sid: str = Depends(current_session)):
+    now = time.time()
+    start = now - hours * 3600
+    bucket = max(1.0, hours * 3600 / points)
+    rows = db.q(
+        "SELECT CAST((ts - ?) / ? AS INTEGER) AS b, MAX(ts) AS ts, AVG(fairshare) AS fairshare, "
+        "AVG(eff_usage) AS eff_usage, AVG(norm_shares) AS norm_shares, AVG(run_jobs) AS run_jobs, "
+        "AVG(run_cpus) AS run_cpus, AVG(run_gpus) AS run_gpus, AVG(run_nodes) AS run_nodes, "
+        "AVG(pend_jobs) AS pend_jobs, AVG(pend_cpus) AS pend_cpus, AVG(pend_gpus) AS pend_gpus "
+        "FROM cluster_samples WHERE session_id=? AND cluster=? AND user=? AND ts>=? GROUP BY b ORDER BY b",
+        (start, bucket, sid, cluster.lower(), user, start))
+    keys = ["ts", "fairshare", "eff_usage", "norm_shares", "run_jobs", "run_cpus", "run_gpus", "run_nodes",
+            "pend_jobs", "pend_cpus", "pend_gpus"]
+    return {"start": start, "end": now, "bucket": bucket, "samples": [{k: r[k] for k in keys} for r in rows]}
+
+
 @app.get("/api/clusters")
 def list_clusters(sid: str = Depends(current_session)):
     now = time.time()
@@ -802,8 +858,8 @@ def list_clusters(sid: str = Depends(current_session)):
             else:
                 without += 1
             continue
-        key = ((d.get("cluster") or r["hostname"]).lower(), d.get("user") or r["username"] or "")
-        g = groups.setdefault(key, {"name": d.get("cluster") or r["hostname"], "user": key[1], "systems": [],
+        key = _cluster_key(d, r["hostname"], r["username"])
+        g = groups.setdefault(key, {"name": d.get("cluster") or r["hostname"], "key": key[0], "user": key[1], "systems": [],
                                     "data": None, "source": None, "_rank": None})
         g["systems"].append({"id": r["id"], "name": _name(r), "status": status, "refreshing": r["id"] in refreshing})
         rank = (status == "up", d.get("jobs_at") or 0)

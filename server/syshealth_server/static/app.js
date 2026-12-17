@@ -157,7 +157,7 @@ function rangeControl(el, current, onPick) {
 
 // ================================================================== charts
 /** Line chart with crosshair tooltip. One y-axis; series share a unit. */
-function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 150, gap }) {
+function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 150, gap, fmt, onHover, onLeave }) {
   const W = Math.max(260, el.clientWidth || 480), H = height;
   const m = { l: 34, r: 10, t: 10, b: 22 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
@@ -171,7 +171,7 @@ function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 15
   const ticksY = [0, max / 2, max];
   const ticksX = timeTicks(start, end, 4);
   const withDate = end - start > 86400 * 1.5;
-  const fmtV = (v) => (unit === "%" ? fmtPct(v, v < 10 ? 1 : 0) : fmtNum(v, 2));
+  const fmtV = fmt || ((v) => (unit === "%" ? fmtPct(v, v < 10 ? 1 : 0) : fmtNum(v, 2)));
   const paths = series.map((s) => {
     let d = "", prev = null;
     for (const [t, v] of s.points) {
@@ -185,7 +185,7 @@ function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 15
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(series.map((s) => s.name).join(", "))} chart">
     <g class="axis">
       ${ticksY.map((v) => `<line class="gridline" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/>
-        <text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${unit === "%" ? Math.round(v) + "%" : fmtNum(v, 1)}</text>`).join("")}
+        <text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${unit === "%" ? Math.round(v) + "%" : fmtNum(v, Number.isInteger(v) ? 0 : 1)}</text>`).join("")}
       ${ticksX.map((t) => `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${fmtTime(t, withDate)}</text>`).join("")}
     </g>
     ${paths}
@@ -195,25 +195,38 @@ function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 15
   </svg>`;
   const svg = $("svg", el), xh = $(".xhair", el), dots = $(".dots", el);
   const ref = series[0]?.points || [];
-  $("rect", svg).addEventListener("mousemove", (ev) => {
-    if (!ref.length) return;
-    const r = svg.getBoundingClientRect();
-    const px = ((ev.clientX - r.left) / r.width) * W;
-    const t = start + ((px - m.l) / iw) * (end - start);
+  const nearest = (t) => {
     let best = 0;
     for (let i = 1; i < ref.length; i++) if (Math.abs(ref[i][0] - t) < Math.abs(ref[best][0] - t)) best = i;
+    return best;
+  };
+  const mark = (best) => {
     const tt = ref[best][0];
     xh.setAttribute("x1", x(tt)); xh.setAttribute("x2", x(tt)); xh.setAttribute("visibility", "visible");
     dots.innerHTML = series.map((s) => {
       const p = s.points[best];
       return p && p[1] != null ? `<circle cx="${x(p[0])}" cy="${y(p[1])}" r="4" fill="${s.color}" stroke="${css("--glass-strong") || "#fff"}" stroke-width="2"/>` : "";
     }).join("");
+    return tt;
+  };
+  const handle = {
+    showAt(t) { if (ref.length) mark(nearest(t)); },
+    hide() { dots.innerHTML = ""; xh.setAttribute("visibility", "hidden"); },
+  };
+  $("rect", svg).addEventListener("mousemove", (ev) => {
+    if (!ref.length) return;
+    const r = svg.getBoundingClientRect();
+    const px = ((ev.clientX - r.left) / r.width) * W;
+    const best = nearest(start + ((px - m.l) / iw) * (end - start));
+    const tt = mark(best);
+    onHover?.(tt, handle);
     tip.show(`<div class="tt-title">${fmtTime(tt, true)}</div>` + series.map((s) => {
       const p = s.points[best];
-      return `<div class="tt-row"><span><span class="sw" style="background:${s.color}"></span>${esc(s.name)}</span><b>${p ? fmtV(p[1]) : "–"}</b></div>`;
+      return `<div class="tt-row"><span><span class="sw" style="background:${s.color}"></span>${esc(s.name)}</span><b>${p && p[1] != null ? fmtV(p[1]) : "–"}</b></div>`;
     }).join(""), ev.clientX, ev.clientY);
   });
-  $("rect", svg).addEventListener("mouseleave", () => { tip.hide(); dots.innerHTML = ""; xh.setAttribute("visibility", "hidden"); });
+  $("rect", svg).addEventListener("mouseleave", () => { tip.hide(); handle.hide(); onLeave?.(); });
+  return handle;
 }
 function niceCeil(v) {
   const p = Math.pow(10, Math.floor(Math.log10(v)));
@@ -1651,7 +1664,8 @@ function initAgents() {
 // squeue. Polled every 10 s only while this tab is shown and visible.
 const CLUSTERS_POLL_MS = 10000;
 const clusters = {
-  data: null, fetchedAt: 0, timer: null, busy: false, failures: 0,
+  data: null, fetchedAt: 0, timer: null, busy: false, failures: 0, cards: new Map(),
+  hours: Number(localStorage.getItem("syshealth.clusterHours")) || 24 * 7,
   open: new Set(JSON.parse(localStorage.getItem("syshealth.clusterOpen") || "[]")),
 };
 const JOB_STATE = {
@@ -1762,8 +1776,7 @@ function clusterHTML(c, now) {
     const id = `${c.name}|${key}`;
     return `<details class="cl-sec" data-key="${esc(id)}"${clusters.open.has(id) ? " open" : ""}><summary>${ICON.chev}<h3>${title}</h3><span class="muted">${count}</span></summary>${body}</details>`;
   };
-  return `<div class="glass card cluster">
-    <div class="section-head">
+  const top = `<div class="section-head">
       <h2>${esc(c.name)}</h2><span class="muted">as <span class="mono">${esc(c.user)}</span></span>
       ${stale ? `<span class="pill warning">${ICON.warning}${src?.status !== "up" ? `${esc(src?.name || "system")} is down` : "Stale"}</span>` : ""}
       <div class="spacer"></div>
@@ -1771,8 +1784,8 @@ function clusterHTML(c, now) {
       <button class="btn small" data-refresh="${esc(c.source)}" ${refreshing || src?.status !== "up" ? "disabled" : ""}>${refreshing ? "Refreshing…" : "Refresh"}</button>
     </div>
     ${errs.length ? `<div class="chips" style="margin:-4px 0 12px">${errs.map(([k, v]) => `<span class="chip ${k === "sacct" ? "" : "warning"}" title="${esc(v)}"><span class="mono">${esc(k)}</span>: ${esc(trunc(v, 90))}</span>`).join("")}</div>` : ""}
-    ${tiles}
-    <div class="section-head" style="margin-top:6px"><h3 style="margin:0">Running</h3><span class="muted">${running.length}</span></div>
+    ${tiles}`;
+  const bottom = `<div class="section-head" style="margin-top:18px"><h3 style="margin:0">Running</h3><span class="muted">${running.length}</span></div>
     ${runTable}
     <div class="section-head" style="margin-top:18px"><h3 style="margin:0">Pending</h3><span class="muted">${pending.length}</span></div>
     ${pendTable}
@@ -1780,8 +1793,8 @@ function clusterHTML(c, now) {
     ${section("recent", "Ended in the last 24 h", `${recent.length}${failed ? ` · <span style="color:var(--critical-text)">${failed} failed</span>` : ""}`, recentTable)}
     ${section("partitions", "Partitions", parts.length, partTable)}
     ${shares.length > 1 ? section("shares", "Fair share by account", shares.length, `<div class="tbl"><table class="t"><thead><tr><th>Account</th><th class="num">Fair share</th><th class="num">Effective usage</th><th class="num">Normalized share</th><th class="num">Raw usage</th></tr></thead><tbody>
-      ${shares.map((r) => `<tr><td class="mono">${esc(r.account)}</td><td class="num">${r.fairshare != null ? r.fairshare.toFixed(6) : "–"}</td><td class="num">${r.effective_usage != null ? (r.effective_usage * 100).toFixed(2) + "%" : "–"}</td><td class="num">${r.norm_shares != null ? (r.norm_shares * 100).toFixed(2) + "%" : "–"}</td><td class="num">${fmtNum(r.raw_usage)}</td></tr>`).join("")}</tbody></table></div>`) : ""}
-  </div>`;
+      ${shares.map((r) => `<tr><td class="mono">${esc(r.account)}</td><td class="num">${r.fairshare != null ? r.fairshare.toFixed(6) : "–"}</td><td class="num">${r.effective_usage != null ? (r.effective_usage * 100).toFixed(2) + "%" : "–"}</td><td class="num">${r.norm_shares != null ? (r.norm_shares * 100).toFixed(2) + "%" : "–"}</td><td class="num">${fmtNum(r.raw_usage)}</td></tr>`).join("")}</tbody></table></div>`) : ""}`;
+  return { top, bottom };
 }
 
 function renderClusters() {
@@ -1799,8 +1812,93 @@ function renderClusters() {
   $("#clustersSummary").textContent = d.clusters.length
     ? `${d.clusters.length} cluster${d.clusters.length === 1 ? "" : "s"} · ${nJobs} queue line${nJobs === 1 ? "" : "s"}${d.without_slurm ? ` · ${d.without_slurm} system${d.without_slurm === 1 ? "" : "s"} without Slurm` : ""}`
     : "";
-  setHTML(root, d.clusters.length ? d.clusters.map((c) => clusterHTML(c, now)).join("")
-    : `<div class="glass card empty">No Slurm clusters yet. A system shows up here when its client (${esc(d.since)} or newer) finds <span class="mono">squeue</span>, for example on a cluster's login node.</div>`);
+  if (!d.clusters.length) {
+    clusters.cards.clear();
+    setHTML(root, `<div class="glass card empty">No Slurm clusters yet. A system shows up here when its client (${esc(d.since)} or newer) finds <span class="mono">squeue</span>, for example on a cluster's login node.</div>`);
+    return;
+  }
+  if (root.__html) { root.innerHTML = ""; root.__html = null; }
+  const ids = new Set(d.clusters.map(clusterId));
+  for (const [id, el] of clusters.cards) if (!ids.has(id)) { el.remove(); clusters.cards.delete(id); }
+  d.clusters.forEach((c, i) => {
+    const id = clusterId(c);
+    let el = clusters.cards.get(id);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "glass card cluster";
+      el.innerHTML = `<div class="cl-top"></div>
+        <div class="cl-charts">
+          <div class="section-head" style="margin:18px 0 6px"><h3 style="margin:0">History</h3>
+            <span class="faint" style="font-size:12.5px">Hover a chart to see all three at the same moment</span>
+            <div class="spacer"></div><div class="segmented range"></div></div>
+          <div class="cl-chart"><div class="chart-label">Fair share <span class="faint">(1 = nothing used, 0.5 = used exactly your share, near 0 = far over it)</span></div><div class="chart" data-c="fs"></div></div>
+          <div class="cl-chart"><div class="chart-label">Allocated CPUs <span class="legend cl-legend"><span><span class="sw" style="background:var(--series-1)"></span>Running</span><span><span class="sw" style="background:var(--series-2)"></span>Pending</span></span></div><div class="chart" data-c="cpu"></div></div>
+          <div class="cl-chart" data-gpu hidden><div class="chart-label">Allocated GPUs <span class="legend cl-legend"><span><span class="sw" style="background:var(--series-1)"></span>Running</span><span><span class="sw" style="background:var(--series-2)"></span>Pending</span></span></div><div class="chart" data-c="gpu"></div></div>
+        </div>
+        <div class="cl-bottom"></div>`;
+      el.dataset.id = id;
+      clusters.cards.set(id, el);
+      rangeControl($(".range", el), clusters.hours, (h) => {
+        clusters.hours = h; localStorage.setItem("syshealth.clusterHours", String(h));
+        for (const card of clusters.cards.values()) {
+          card.__histAt = 0;
+          const seg = $(".range", card);
+          $$("button", seg).forEach((b) => b.setAttribute("aria-selected", String(Number(b.dataset.h) === h)));
+          placeLens(seg);
+        }
+        loadClusterHistory();
+      });
+    }
+    const { top, bottom } = clusterHTML(c, now);
+    setHTML($(".cl-top", el), top);
+    setHTML($(".cl-bottom", el), bottom);
+    el.__cluster = c;
+    if (root.children[i] !== el) root.insertBefore(el, root.children[i] || null);
+  });
+  loadClusterHistory();
+}
+
+const clusterId = (c) => `${c.key}|${c.user}`;
+const CLUSTER_HIST_MS = 60000;
+
+/** Fetch (at most once a minute per cluster, or on a range change) and draw the history charts. */
+async function loadClusterHistory() {
+  for (const el of clusters.cards.values()) {
+    const c = el.__cluster;
+    if (!c || el.__histBusy || Date.now() - (el.__histAt || 0) < CLUSTER_HIST_MS) continue;
+    el.__histBusy = true;
+    try {
+      const h = await api("GET", `/api/clusters/history?cluster=${encodeURIComponent(c.key)}&user=${encodeURIComponent(c.user)}&hours=${clusters.hours}`);
+      el.__hist = h; el.__histAt = Date.now();
+      drawClusterHistory(el);
+    } catch { /* the next poll tries again */ } finally { el.__histBusy = false; }
+  }
+}
+
+function drawClusterHistory(el) {
+  const h = el.__hist;
+  if (!h) return;
+  if (!h.samples.length) {
+    $$(".chart", el).forEach((c) => { c.innerHTML = `<div class="empty">No history yet. It fills in as the client reports.</div>`; });
+    return;
+  }
+  const pts = (k) => h.samples.map((p) => [p.ts, p[k]]);
+  const charts = [];
+  const opts = { start: h.start, end: h.end, gap: Math.max(h.bucket * 3, 300), unit: "", height: 130,
+    onHover: (t, src) => charts.forEach((ch) => ch !== src && ch.showAt(t)),
+    onLeave: () => charts.forEach((ch) => ch.hide()) };
+  charts.push(lineChart($('[data-c="fs"]', el), { ...opts, yMax: 1, fmt: (v) => fmtNum(v, 3),
+    series: [{ name: "Fair share", color: css("--series-1"), points: pts("fairshare") }] }));
+  charts.push(lineChart($('[data-c="cpu"]', el), { ...opts, yMax: null, fmt: (v) => fmtNum(v),
+    series: [{ name: "Running", color: css("--series-1"), points: pts("run_cpus") },
+             { name: "Pending", color: css("--series-2"), points: pts("pend_cpus") }] }));
+  const anyGpu = h.samples.some((p) => p.run_gpus || p.pend_gpus);
+  $("[data-gpu]", el).hidden = !anyGpu;
+  if (anyGpu) {
+    charts.push(lineChart($('[data-c="gpu"]', el), { ...opts, yMax: null, fmt: (v) => fmtNum(v),
+      series: [{ name: "Running", color: css("--series-1"), points: pts("run_gpus") },
+               { name: "Pending", color: css("--series-2"), points: pts("pend_gpus") }] }));
+  }
 }
 
 async function pollClusters() {
@@ -1829,7 +1927,8 @@ function initClusters() {
     if (e.target.open) clusters.open.add(k); else clusters.open.delete(k);
     localStorage.setItem("syshealth.clusterOpen", JSON.stringify([...clusters.open]));
     // keep the cached HTML in step with what the user opened, so the next poll doesn't undo it
-    root.__html = null;
+    const part = e.target.closest(".cl-bottom");
+    if (part) part.__html = null;
   }, true);
   root.addEventListener("click", async (e) => {
     const b = e.target.closest("[data-refresh]");
@@ -1893,7 +1992,7 @@ function showWelcome(msg) {
 }
 function resetState() {
   Object.assign(agents, { data: null, firstLoad: true }); agents.seenCmds.clear(); $("#agentList").innerHTML = ""; $("#agentList").__html = null;
-  clusters.data = null; $("#clusterList").innerHTML = ""; $("#clusterList").__html = null;
+  clusters.data = null; clusters.cards.clear(); $("#clusterList").innerHTML = ""; $("#clusterList").__html = null;
   Object.assign(ftst, { data: null, selected: null }); ftst.runEls.clear(); $("#ftstRuns").innerHTML = ""; $("#ftstRuns").__html = null;
   Object.assign(state, { systems: [], graph: null, open: new Set(), selected: new Set(), details: new Map() });
   Object.assign(graph, { nodes: [], edges: [], pending: [], pos: {}, _sig: null, _loadedOnce: false });
