@@ -26,7 +26,7 @@ The client reads its settings from the managed user's `~/.bashrc` on every
 cycle, so changing them there takes effect without a restart:
 
 ```bash
-export SYSHEALTH_URL="https://syshealth.wsbrg.com"   # optional, this is the default
+export SYSHEALTH_URL="https://syshealth.example.com"   # your SysHealth server
 export SYSHEALTH_API="the session's API key from the dashboard"
 export SYSHEALTH_USER="caddy basic auth user"
 export SYSHEALTH_PASSWORD="caddy basic auth password"
@@ -35,7 +35,7 @@ export SYSHEALTH_PASSWORD="caddy basic auth password"
 ## Install (no sudo needed)
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash
+curl -fsSL -u USER https://syshealth.example.com/install.sh | bash
 ```
 
 The script asks for the URL, basic auth user/password and API key, writes

@@ -354,7 +354,7 @@ def agent_command_result(cid: int, res: CommandResult, x_syshealth_key: Optional
 @app.get("/api/config")
 def config():
     return {"interval": INTERVAL, "down_after": DOWN_AFTER, "retention_days": RETENTION_DAYS,
-            "now": time.time()}
+            "install_url": INSTALL_URL, "now": time.time()}
 
 
 # -------------------------------------------------------------- sessions
@@ -686,8 +686,14 @@ def env_op(op: EnvOp, sid: str = Depends(current_session)):
 
 # --------------------------------------------------------- client updates
 PYPI_JSON = "https://pypi.org/pypi/syshealth-client/json"
-GITHUB_INIT = "https://raw.githubusercontent.com/NayerAI/syshealth/main/client/src/syshealth_client/__init__.py"
-GITHUB_SPEC = "syshealth-client @ https://github.com/NayerAI/syshealth/archive/refs/heads/main.tar.gz#subdirectory=client"
+# Optional: a GitHub repository ("owner/name") whose main branch also offers the client
+GITHUB_REPO = os.environ.get("SYSHEALTH_GITHUB_REPO", "").strip().strip("/")
+GITHUB_INIT = (f"https://raw.githubusercontent.com/{GITHUB_REPO}/main/client/src/syshealth_client/__init__.py"
+               if GITHUB_REPO else "")
+GITHUB_SPEC = (f"syshealth-client @ https://github.com/{GITHUB_REPO}/archive/refs/heads/main.tar.gz#subdirectory=client"
+               if GITHUB_REPO else "")
+# Optional: where the dashboard's install command fetches install.sh (default: this server's /install.sh)
+INSTALL_URL = os.environ.get("SYSHEALTH_INSTALL_URL", "").strip()
 SELF_UPDATE_SINCE = (0, 1, 2)
 KEYGEN_SINCE = (0, 1, 3)  # first client version that can run ssh-keygen  # first client version that understands "self_update"
 _latest: dict = {"at": 0.0}
@@ -724,7 +730,7 @@ def latest_client(force: bool = False) -> dict:
         except Exception:
             pass
         try:
-            m = re.search(r'__version__\s*=\s*"([^"]+)"', _fetch(f"{GITHUB_INIT}?t={int(time.time())}"))
+            m = GITHUB_INIT and re.search(r'__version__\s*=\s*"([^"]+)"', _fetch(f"{GITHUB_INIT}?t={int(time.time())}"))
             if m:
                 found.append((m.group(1), "github"))
         except Exception:
@@ -1106,7 +1112,7 @@ async def agent_screen(body: ScreenIn, x_syshealth_key: Optional[str] = Header(N
 
 
 # ------------------------------------------------------------------ FTST
-# SysHealth is the server for ftst (github.com/NayerAI/ftst, the drop-in tqdm
+# SysHealth is the server for ftst (the drop-in tqdm
 # replacement). It speaks the same HTTP API as `ftst serve`, so unmodified ftst
 # clients report here: FTST_HOST is this server, FTST_USER/FTST_PASSWORD are the
 # Caddy login, and FTST_API is the session's SysHealth API key.
@@ -1348,7 +1354,8 @@ def install_script(request: Request):
     for cand in (_HERE.parent / "install.sh", _HERE.parent.parent / "install.sh"):
         if cand.is_file():
             base = str(request.base_url).rstrip("/")
-            text = cand.read_text().replace("__SYSHEALTH_DEFAULT_URL__", base)
+            text = (cand.read_text().replace("__SYSHEALTH_DEFAULT_URL__", base)
+                    .replace("__SYSHEALTH_FALLBACK_PACKAGE__", GITHUB_SPEC))
             return PlainTextResponse(text, media_type="text/x-shellscript")
     raise HTTPException(404, "install.sh not found")
 

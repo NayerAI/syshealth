@@ -25,7 +25,6 @@ from . import __version__, agents, bashrc, slurm, sshkeys, update
 from .metrics import Collector
 
 log = logging.getLogger("syshealth")
-DEFAULT_URL = "https://syshealth.wsbrg.com"
 
 
 @dataclass
@@ -128,7 +127,6 @@ class Config:
             v = found.get(k) or os.environ.get(k)
             if v:
                 out[k] = os.path.expandvars(v)
-        out.setdefault("SYSHEALTH_URL", DEFAULT_URL)
         if self._server_override:
             out["SYSHEALTH_URL"] = self._server_override
         return out

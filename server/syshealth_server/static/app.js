@@ -64,11 +64,14 @@ const session = {
   set key(v) { if (v) localStorage.setItem(KEY_STORE, v); else localStorage.removeItem(KEY_STORE); },
   info: null,
 };
-const INSTALL_URL = "https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh";
-const DEFAULT_SERVER = "https://syshealth.wsbrg.com";
+// the server's SYSHEALTH_INSTALL_URL, else its own /install.sh (which pre-fills its URL)
+let installUrl = "";
+fetch("/api/config").then((r) => r.json()).then((c) => { installUrl = c.install_url || ""; }).catch(() => {});
 function installCommand(key) {
-  const url = location.origin === DEFAULT_SERVER ? "" : `SYSHEALTH_URL=${location.origin} `;
-  return `curl -fsSL ${INSTALL_URL} | ${url}SYSHEALTH_API=${key} bash`;
+  const own = `${location.origin}/install.sh`;
+  const src = installUrl || own;
+  const url = src.startsWith(`${location.origin}/`) ? "" : `SYSHEALTH_URL=${location.origin} `;
+  return `curl -fsSL ${src} | ${url}SYSHEALTH_API=${key} bash`;
 }
 
 async function api(method, path, body) {
@@ -1009,7 +1012,7 @@ async function envSubmit(body) {
 }
 
 // ================================================================ progress
-// ftst progress bars (github.com/NayerAI/ftst). SysHealth itself is the ftst
+// ftst progress bars. SysHealth itself is the ftst
 // server: clients report here with FTST_API = the session key. Polled every 2 s only while this tab is shown
 // and the browser tab is visible; nothing animates between polls.
 const FTST_POLL_MS = 2000;

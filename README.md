@@ -31,12 +31,12 @@ editing across many systems at once.
   install command, and lets you leave. Each session sees only its own
   systems, so several people can share one server. Keys are stored hashed.
 * **Client updates**: every system shows its client version, with an
-  "update to x.y.z" badge when PyPI or GitHub main has a newer one. *Update
+  "update to x.y.z" badge when PyPI (or GitHub main, with `SYSHEALTH_GITHUB_REPO`) has a newer one. *Update
   clients* in the Systems tab (all, or only the ticked systems) or the button
   on a system's page makes the clients upgrade themselves and restart.
   Clients older than 0.1.2 need the install command re-run once.
 * **Progress**: SysHealth is also the server for
-  [ftst](https://github.com/NayerAI/ftst), the drop-in tqdm replacement. It
+  ftst, the drop-in tqdm replacement. It
   answers the same API as `ftst serve` (`POST /api/report` etc.), so plain
   ftst clients report here with `FTST_HOST` = this server, `FTST_USER` /
   `FTST_PASSWORD` = the Caddy login and `FTST_API` = the session's SysHealth
@@ -103,9 +103,9 @@ Everything persistent is in `./data` (`data/syshealth.db`, SQLite). The
 container listens on port 8000 on the `caddy_net` network. Example Caddyfile:
 
 ```
-syshealth.wsbrg.com {
+syshealth.example.com {
     basic_auth {
-        felix <bcrypt hash from `caddy hash-password`>
+        admin <bcrypt hash from `caddy hash-password`>
     }
     reverse_proxy syshealth:8000
 }
@@ -116,7 +116,12 @@ session's API key (`X-SysHealth-Key`); clients send it from `SYSHEALTH_API`.
 
 Optional settings in `app.env`: `SYSHEALTH_INTERVAL` (heartbeat seconds, 15),
 `SYSHEALTH_DOWN_AFTER` (seconds without heartbeat until Down, 60),
-`SYSHEALTH_RETENTION_DAYS` (30).
+`SYSHEALTH_RETENTION_DAYS` (30), `SYSHEALTH_INSTALL_URL` (where the
+dashboard's install command fetches `install.sh`; default this server's own
+`/install.sh`, which needs `-u USER` behind basic auth, so a public copy such as
+the raw GitHub URL of `install.sh` is handier), `SYSHEALTH_GITHUB_REPO`
+(`owner/name`: also offer client updates from that repository's main branch,
+and let the installer fall back to it when the client isn't on PyPI).
 
 ## Client
 
@@ -124,15 +129,15 @@ On each agent (no sudo needed), run the install command from the session
 menu, which already contains the session's key:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | SYSHEALTH_API=sh_… bash
+curl -fsSL -u USER https://syshealth.example.com/install.sh | SYSHEALTH_API=sh_… bash
 ```
 
-It asks for the server URL (default `https://syshealth.wsbrg.com`), the
+It asks for the server URL (pre-filled when fetched from the server), the
 Caddy basic auth user and password, and the API key if it wasn't passed; writes them as exports
 into `~/.bashrc` (and `~/.zshrc` if you use zsh); installs the client with
 uv; checks the connection; and sets it up to start at boot (systemd user
-service, or cron `@reboot` + watchdog when that isn't possible). The server
-also serves the same script at `/install.sh`. Details in
+service, or cron `@reboot` + watchdog when that isn't possible). The script is
+`install.sh` in this repository; the server serves it at `/install.sh`. Details in
 [client/README.md](client/README.md).
 
 Publish a new version with `cd client && uv build && uv publish`.
