@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # SysHealth client installer. No root needed.
 #
-#   curl -fsSL https://raw.githubusercontent.com/NayerAI/syshealth/main/install.sh | bash
+#   curl -fsSL -u USER https://YOUR-SERVER/install.sh | bash
 #
-# or from the server itself (pre-fills that server's URL):
-#
-#   curl -fsSL -u USER https://syshealth.wsbrg.com/install.sh | bash
+# Fetched from the server like this, it pre-fills that server's URL.
 #
 # It asks for the server URL, the basic auth user and password and the API key,
 # writes them as exports into ~/.bashrc (and ~/.zshrc if you use zsh), installs
@@ -16,9 +14,10 @@
 set -euo pipefail
 
 DEFAULT_URL="__SYSHEALTH_DEFAULT_URL__"
-case "$DEFAULT_URL" in __*) DEFAULT_URL="https://syshealth.wsbrg.com" ;; esac
+case "$DEFAULT_URL" in __*) DEFAULT_URL="" ;; esac
 PACKAGE="${SYSHEALTH_PACKAGE:-syshealth-client}"
-FALLBACK_PACKAGE="syshealth-client @ https://github.com/NayerAI/syshealth/archive/refs/heads/main.tar.gz#subdirectory=client"
+FALLBACK_PACKAGE="${SYSHEALTH_FALLBACK_PACKAGE:-__SYSHEALTH_FALLBACK_PACKAGE__}"
+case "$FALLBACK_PACKAGE" in __*) FALLBACK_PACKAGE="" ;; esac
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '  %s\n' "$*"; }
@@ -76,7 +75,7 @@ if ! command -v uv >/dev/null 2>&1; then
   command -v uv >/dev/null 2>&1 || fail "uv could not be installed."
 fi
 if ! uv tool install --quiet --upgrade --python ">=3.9" "$PACKAGE" 2>/tmp/syshealth-install.$$; then
-  if [ -z "${SYSHEALTH_PACKAGE:-}" ]; then
+  if [ -z "${SYSHEALTH_PACKAGE:-}" ] && [ -n "$FALLBACK_PACKAGE" ]; then
     info "Not on PyPI yet, installing from GitHub instead"
     uv tool install --quiet --upgrade --python ">=3.9" "$FALLBACK_PACKAGE" || { cat /tmp/syshealth-install.$$ >&2; fail "Installing the client failed."; }
   else
