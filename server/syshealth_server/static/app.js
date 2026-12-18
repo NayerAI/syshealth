@@ -157,7 +157,7 @@ function rangeControl(el, current, onPick) {
 
 // ================================================================== charts
 /** Line chart with crosshair tooltip. One y-axis; series share a unit. */
-function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 150, gap, fmt, onHover, onLeave }) {
+function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 150, gap, fmt, onHover, onLeave, symmetric }) {
   const W = Math.max(260, el.clientWidth || 480), H = height;
   const m = { l: 34, r: 10, t: 10, b: 22 };
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
@@ -166,9 +166,16 @@ function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 15
     max = Math.max(1, ...series.flatMap((s) => s.points.map((p) => p[1] ?? 0)));
     max = niceCeil(max);
   }
+  let min = 0;
+  if (symmetric) {
+    // scale to the 98th percentile so one jump (a usage reset, a restart) doesn't flatten the rest
+    const abs = series.flatMap((s) => s.points.map((p) => Math.abs(p[1] ?? 0))).sort((a, b) => a - b);
+    max = niceCeil(Math.max(1e-6, (abs[Math.floor((abs.length - 1) * 0.98)] || 0) * 1.15));
+    min = -max;
+  }
   const x = (t) => m.l + ((t - start) / (end - start)) * iw;
-  const y = (v) => m.t + ih - (Math.min(v, max) / max) * ih;
-  const ticksY = [0, max / 2, max];
+  const y = (v) => m.t + ih - ((Math.max(min, Math.min(v, max)) - min) / (max - min)) * ih;
+  const ticksY = symmetric ? [min, 0, max] : [0, max / 2, max];
   const ticksX = timeTicks(start, end, 4);
   const withDate = end - start > 86400 * 1.5;
   const fmtV = fmt || ((v) => (unit === "%" ? fmtPct(v, v < 10 ? 1 : 0) : fmtNum(v, 2)));
@@ -185,7 +192,7 @@ function lineChart(el, { series, start, end, yMax = 100, unit = "%", height = 15
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" height="${H}" role="img" aria-label="${esc(series.map((s) => s.name).join(", "))} chart">
     <g class="axis">
       ${ticksY.map((v) => `<line class="gridline" x1="${m.l}" x2="${W - m.r}" y1="${y(v)}" y2="${y(v)}"/>
-        <text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${unit === "%" ? Math.round(v) + "%" : fmtNum(v, Number.isInteger(v) ? 0 : 1)}</text>`).join("")}
+        <text x="${m.l - 6}" y="${y(v) + 3.5}" text-anchor="end">${unit === "%" ? Math.round(v) + "%" : fmt ? fmt(v) : fmtNum(v, Number.isInteger(v) ? 0 : 1)}</text>`).join("")}
       ${ticksX.map((t) => `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${fmtTime(t, withDate)}</text>`).join("")}
     </g>
     ${paths}
@@ -1772,9 +1779,35 @@ function clusterHTML(c, now) {
     </tbody></table></div>` : `<div class="empty">${d.errors?.sacct ? "Job accounting (sacct) is not available on this cluster." : d.recent ? "No jobs ended in the last 24 hours." : "Not reported yet."}</div>`;
 
   const failed = recent.filter((j) => ENDED_STATE[j.state] === "critical").length;
-  const section = (key, title, count, body) => {
+  const u = d.usage;
+  let usageBody = "", usageCount = "";
+  if (u && u.groups) {
+    const fh = (sec) => fmtNum(sec / 3600, sec < 36000 ? 1 : 0);
+    const share = (x) => (u.total ? (x / u.total) * 100 : 0);
+    const raw = fair?.raw_usage;
+    const cover = raw ? u.total / raw : null;
+    const fairTree = !/NO_FAIR_TREE/i.test(d.priority?.flags || "");  // Fair Tree is the default since Slurm 19.05
+    const rows = u.groups.map((g) => `<tr><td class="mono">${esc(g.id)}${g.tasks > 1 ? `<span class="faint">_[…]</span>` : ""}</td><td class="cmd" title="${esc(g.name)}">${esc(g.name)}</td><td>${esc(g.partition)}</td>
+        <td class="num">${fmtNum(g.tasks)}</td><td class="num">${g.running ? `<span class="pill up">${g.running} running</span>` : `<span class="faint">ended ${esc(agoCoarse(g.last_end))}</span>`}</td>
+        <td class="num">${fh(g.usage)}</td><td class="num">${fmtPct(share(g.usage), share(g.usage) < 10 ? 1 : 0)}<span class="bar"><span style="width:${share(g.usage).toFixed(1)}%"></span></span></td></tr>`).join("");
+    const other = u.other ? `<tr class="faint"><td colspan="2">${u.other.jobs} smaller job${u.other.jobs === 1 ? "" : "s"}</td><td></td><td class="num">${fmtNum(u.other.tasks)}</td><td class="num">${u.other.running ? `${u.other.running} running` : ""}</td>
+        <td class="num">${fh(u.other.usage)}</td><td class="num">${fmtPct(share(u.other.usage), 1)}</td></tr>` : "";
+    const hl = u.half_life ? `half-life of ${fmtDur(u.half_life)}` : "no decay configured";
+    usageBody = u.groups.length ? `<p class="faint cl-explain">Estimated from <span class="mono">sacct</span> over the last ${fmtNum(u.days)} days: each job's billing (CPUs if no billing weight) × run time, decayed with the cluster's ${esc(hl)}. This decayed usage is what pushes your fair share down.
+        ${u.rate ? `Jobs running now add <b>${fmtNum(u.rate)}</b> billing-hours every hour.` : "Nothing of yours is running, so your usage only decays now."}
+        ${cover != null ? `The estimate is ${fmtPct(cover * 100)} of the usage <span class="mono">sshare</span> reports${cover < 0.7 || cover > 1.3 ? " (older jobs, other weights or a usage reset explain the difference)" : ""}.` : ""}
+        ${fairTree ? "With Fair Tree, fair share also depends on how your usage ranks against others in your account, so read this as what drives your usage rather than an exact split of the number." : ""}</p>
+      <div class="tbl"><table class="t"><thead><tr><th>Job</th><th>Name</th><th>Partition</th><th class="num">Tasks</th><th class="num">Now</th><th class="num">Decayed usage (billing·h)</th><th class="num">Share</th></tr></thead>
+      <tbody>${rows}${other}</tbody></table></div>`
+      : `<div class="empty">No jobs ran in the last ${fmtNum(u.days)} days, so nothing is lowering your fair share.</div>`;
+    usageCount = u.groups.length ? `${u.groups.length + (u.other?.jobs || 0)} job${u.groups.length + (u.other?.jobs || 0) === 1 ? "" : "s"}` : "";
+  } else {
+    usageBody = `<div class="empty">${d.errors?.sacct ? "Needs job accounting (sacct), which isn't available on this cluster." : "Not reported yet (needs client 0.3.1; it updates every 10 min)."}</div>`;
+  }
+  const section = (key, title, count, body, openByDefault = false) => {
     const id = `${c.name}|${key}`;
-    return `<details class="cl-sec" data-key="${esc(id)}"${clusters.open.has(id) ? " open" : ""}><summary>${ICON.chev}<h3>${title}</h3><span class="muted">${count}</span></summary>${body}</details>`;
+    // the stored set holds the sections whose state differs from their default
+    return `<details class="cl-sec" data-key="${esc(id)}" data-default="${openByDefault ? 1 : 0}"${clusters.open.has(id) !== openByDefault ? " open" : ""}><summary>${ICON.chev}<h3>${title}</h3><span class="muted">${count}</span></summary>${body}</details>`;
   };
   const top = `<div class="section-head">
       <h2>${esc(c.name)}</h2><span class="muted">as <span class="mono">${esc(c.user)}</span></span>
@@ -1785,7 +1818,8 @@ function clusterHTML(c, now) {
     </div>
     ${errs.length ? `<div class="chips" style="margin:-4px 0 12px">${errs.map(([k, v]) => `<span class="chip ${k === "sacct" ? "" : "warning"}" title="${esc(v)}"><span class="mono">${esc(k)}</span>: ${esc(trunc(v, 90))}</span>`).join("")}</div>` : ""}
     ${tiles}`;
-  const bottom = `<div class="section-head" style="margin-top:18px"><h3 style="margin:0">Running</h3><span class="muted">${running.length}</span></div>
+  const bottom = `${section("usage", "What used your fair share", usageCount, usageBody, true)}
+    <div class="section-head" style="margin-top:18px"><h3 style="margin:0">Running</h3><span class="muted">${running.length}</span></div>
     ${runTable}
     <div class="section-head" style="margin-top:18px"><h3 style="margin:0">Pending</h3><span class="muted">${pending.length}</span></div>
     ${pendTable}
@@ -1829,9 +1863,10 @@ function renderClusters() {
       el.innerHTML = `<div class="cl-top"></div>
         <div class="cl-charts">
           <div class="section-head" style="margin:18px 0 6px"><h3 style="margin:0">History</h3>
-            <span class="faint" style="font-size:12.5px">Hover a chart to see all three at the same moment</span>
+            <span class="faint" style="font-size:12.5px">Hover a chart to see all of them at the same moment</span>
             <div class="spacer"></div><div class="segmented range"></div></div>
           <div class="cl-chart"><div class="chart-label">Fair share <span class="faint">(1 = nothing used, 0.5 = used exactly your share, near 0 = far over it)</span></div><div class="chart" data-c="fs"></div></div>
+          <div class="cl-chart"><div class="chart-label">Fair share change per day <span class="faint">(below 0: falling, i.e. you use more than your share right now)</span></div><div class="chart" data-c="dfs"></div></div>
           <div class="cl-chart"><div class="chart-label">Allocated CPUs <span class="legend cl-legend"><span><span class="sw" style="background:var(--series-1)"></span>Running</span><span><span class="sw" style="background:var(--series-2)"></span>Pending</span></span></div><div class="chart" data-c="cpu"></div></div>
           <div class="cl-chart" data-gpu hidden><div class="chart-label">Allocated GPUs <span class="legend cl-legend"><span><span class="sw" style="background:var(--series-1)"></span>Running</span><span><span class="sw" style="background:var(--series-2)"></span>Pending</span></span></div><div class="chart" data-c="gpu"></div></div>
         </div>
@@ -1875,6 +1910,22 @@ async function loadClusterHistory() {
   }
 }
 
+/** d(fair share)/dt per day. sshare updates every 2 min, so each point is a slope over at least 30 min. */
+function fairshareRate(h) {
+  const pts = h.samples.filter((p) => p.fairshare != null);
+  const win = Math.max(1800, h.bucket * 4);
+  const out = [];
+  let j = 0;
+  for (let i = 0; i < pts.length; i++) {
+    while (j < i && pts[i].ts - pts[j + 1].ts >= win) j++;
+    const dt = pts[i].ts - pts[j].ts;
+    out.push([pts[i].ts, dt >= win * 0.9 && dt < win * 3 ? ((pts[i].fairshare - pts[j].fairshare) / dt) * 86400 : null]);
+  }
+  // keep the x positions in step with the other charts (one point per sample)
+  const byTs = new Map(out.map((p) => [p[0], p[1]]));
+  return h.samples.map((p) => [p.ts, byTs.get(p.ts) ?? null]);
+}
+
 function drawClusterHistory(el) {
   const h = el.__hist;
   if (!h) return;
@@ -1889,6 +1940,9 @@ function drawClusterHistory(el) {
     onLeave: () => charts.forEach((ch) => ch.hide()) };
   charts.push(lineChart($('[data-c="fs"]', el), { ...opts, yMax: 1, fmt: (v) => fmtNum(v, 3),
     series: [{ name: "Fair share", color: css("--series-1"), points: pts("fairshare") }] }));
+  charts.push(lineChart($('[data-c="dfs"]', el), { ...opts, symmetric: true, height: 110,
+    fmt: (v) => (v === 0 ? "0" : (v > 0 ? "+" : "") + fmtNum(v, Math.abs(v) < 0.01 ? 4 : 3)),
+    series: [{ name: "Change per day", color: css("--series-3"), points: fairshareRate(h) }] }));
   charts.push(lineChart($('[data-c="cpu"]', el), { ...opts, yMax: null, fmt: (v) => fmtNum(v),
     series: [{ name: "Running", color: css("--series-1"), points: pts("run_cpus") },
              { name: "Pending", color: css("--series-2"), points: pts("pend_cpus") }] }));
@@ -1924,7 +1978,7 @@ function initClusters() {
   root.addEventListener("toggle", (e) => {
     const k = e.target.dataset?.key;
     if (!k) return;
-    if (e.target.open) clusters.open.add(k); else clusters.open.delete(k);
+    if (e.target.open !== (e.target.dataset.default === "1")) clusters.open.add(k); else clusters.open.delete(k);
     localStorage.setItem("syshealth.clusterOpen", JSON.stringify([...clusters.open]));
     // keep the cached HTML in step with what the user opened, so the next poll doesn't undo it
     const part = e.target.closest(".cl-bottom");

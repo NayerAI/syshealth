@@ -8,7 +8,9 @@ load than a user who runs ``squeue`` now and then:
 * ``squeue -u USER`` every 30 s (the jobs, like ``squeue | grep $USER``),
 * ``sshare -U -u USER`` and ``sinfo`` every 2 min (fair share, partitions),
 * ``sacct -u USER`` every 5 min (jobs that ended in the last 24 h),
-* ``scontrol show config`` once an hour (the cluster name).
+* ``scontrol show config`` once an hour (cluster name, fair-share decay),
+* ``sacct -u USER`` over the decay window every 10 min, to estimate which
+  jobs make up the user's decayed usage (what pushes fair share down).
 
 The dashboard can ask for a refresh right away.
 """
@@ -16,6 +18,7 @@ The dashboard can ask for a refresh right away.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import subprocess
@@ -30,6 +33,9 @@ JOBS_EVERY = 30.0
 SHARE_EVERY = 120.0
 SACCT_EVERY = 300.0
 CONFIG_EVERY = 3600.0
+USAGE_EVERY = 600.0
+USAGE_MAX_DAYS = 28.0       # sacct look-back for the usage breakdown (4 half-lives, at most this)
+USAGE_GROUPS = 25
 DETECT_EVERY = 600.0
 MAX_JOBS = 500
 MAX_RECENT = 100
@@ -42,6 +48,7 @@ SQUEUE_FIELDS = ("id", "partition", "state", "state_long", "elapsed", "limit", "
 SQUEUE_FORMAT = "|".join(("%i", "%P", "%t", "%T", "%M", "%l", "%D", "%C", "%S", "%e", "%V", "%b", "%Q", "%R", "%j"))
 SACCT_FIELDS = ("JobID", "Partition", "State", "ExitCode", "Elapsed", "Start", "End", "AllocCPUS", "NodeList",
                 "JobName")
+USAGE_FIELDS = ("JobID", "Partition", "State", "Start", "End", "AllocCPUS", "AllocTRES", "JobName")
 SSHARE_FIELDS = ("Account", "User", "RawShares", "NormShares", "RawUsage", "EffectvUsage", "FairShare")
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -124,8 +131,23 @@ class Slurm:
         out = self._cmd("scontrol", "show", "config")
         if out is None:
             return None
-        m = re.search(r"^\s*ClusterName\s*=\s*(\S+)", out, re.M)
-        return m.group(1) if m else None
+        cfg = parse_config(out)
+        with self._lock:
+            self._data["priority"] = {"half_life": cfg.get("half_life"), "type": cfg.get("type"),
+                                      "flags": cfg.get("flags")}
+        return cfg.get("cluster")
+
+    def usage(self) -> Optional[dict]:
+        """Each job's part of the user's decayed usage, grouped by job (array tasks together)."""
+        hl = (self._data.get("priority") or {}).get("half_life")
+        days = USAGE_MAX_DAYS if not hl else min(USAGE_MAX_DAYS, 4 * hl / 86400)
+        now = time.time()
+        since = datetime.fromtimestamp(now - days * 86400).strftime("%Y-%m-%dT%H:%M:%S")
+        out = self._cmd("sacct", "-u", self.user, "-X", "-n", "-P", "-S", since, "-E", "now",
+                        "-o", ",".join(USAGE_FIELDS), timeout=60)
+        if out is None:
+            return None
+        return usage_breakdown(out, now, hl, days)
 
     # --------------------------------------------------------------- refresh
     def refresh(self, force: bool = False) -> None:
@@ -135,18 +157,18 @@ class Slurm:
         now = time.time()
         plan = (("cluster", CONFIG_EVERY, self.cluster_name), ("jobs", JOBS_EVERY, self.jobs),
                 ("fairshare", SHARE_EVERY, self.fairshare), ("partitions", SHARE_EVERY, self.partitions),
-                ("recent", SACCT_EVERY, self.recent))
+                ("recent", SACCT_EVERY, self.recent), ("usage", USAGE_EVERY, self.usage))
         for key, every, fn in plan:
             if not force and now - self._due.get(key, 0) < every:
                 continue
             # sacct without accounting fails every time: try it once an hour then
             failed_before = key in (self._data.get("errors") or {})
-            if key == "recent" and failed_before and not force and now - self._due.get(key, 0) < CONFIG_EVERY:
+            if key in ("recent", "usage") and failed_before and not force and now - self._due.get(key, 0) < CONFIG_EVERY:
                 continue
             self._due[key] = now
             value = fn()
             name = {"cluster": "scontrol", "jobs": "squeue", "fairshare": "sshare",
-                    "partitions": "sinfo", "recent": "sacct"}[key]
+                    "partitions": "sinfo", "recent": "sacct", "usage": "sacct"}[key]
             if value is None:
                 continue
             self._ok(name)
@@ -326,3 +348,70 @@ def parse_sacct(out: str) -> list[dict]:
                      "cpus": _int(r["AllocCPUS"]), "nodelist": r["NodeList"]})
     rows.sort(key=lambda r: r["end"] or 0, reverse=True)
     return rows[:MAX_RECENT]
+
+
+def parse_config(out: str) -> dict:
+    """ClusterName, PriorityDecayHalfLife (seconds, None when 0 = no decay), PriorityType and PriorityFlags."""
+    vals = {}
+    for line in out.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            vals[k.strip()] = v.strip()
+    hl = duration(vals.get("PriorityDecayHalfLife", ""))
+    return {"cluster": vals.get("ClusterName") or None, "half_life": hl or None,
+            "type": vals.get("PriorityType") or None, "flags": vals.get("PriorityFlags") or None}
+
+
+_BILLING_RE = re.compile(r"(?:^|,)billing=(\d+(?:\.\d+)?)")
+
+
+def usage_breakdown(out: str, now: float, half_life: Optional[float], days: float) -> dict:
+    """Estimate each job's part of the decayed usage behind fair share.
+
+    Slurm adds billing x seconds to a user's usage while a job runs and halves
+    all usage every ``half_life``. So a job that ran from s to e (e = now if it
+    still runs) with billing b now accounts for
+    b * integral_s^e 2^(-(now - t) / half_life) dt. Without a half-life there is no decay.
+    """
+    lam = math.log(2) / half_life if half_life else 0.0
+    groups: dict[str, dict] = {}
+    for line in out.splitlines():
+        parts = line.split("|", len(USAGE_FIELDS) - 1)
+        if len(parts) < len(USAGE_FIELDS):
+            continue
+        r = dict(zip(USAGE_FIELDS, (p.strip() for p in parts)))
+        start = timestamp(r["Start"])
+        if not start or start > now:
+            continue
+        running = r["State"].startswith("RUNNING")
+        end = now if running else timestamp(r["End"])
+        if not end or end <= start:
+            continue
+        m = _BILLING_RE.search(r["AllocTRES"])
+        billing = float(m.group(1)) if m else float(_int(r["AllocCPUS"]) or 0)
+        if billing <= 0:
+            continue
+        if lam:
+            used = billing / lam * (math.exp(-lam * (now - end)) - math.exp(-lam * (now - start)))
+        else:
+            used = billing * (end - start)
+        gid = re.split(r"[_+.]", r["JobID"], maxsplit=1)[0]
+        g = groups.setdefault(gid, {"id": gid, "name": r["JobName"], "partition": r["Partition"], "tasks": 0,
+                                    "running": 0, "rate": 0.0, "usage": 0.0, "billing_seconds": 0.0,
+                                    "last_end": 0.0})
+        g["tasks"] += 1
+        g["usage"] += used
+        g["billing_seconds"] += billing * (end - start)
+        g["last_end"] = max(g["last_end"], end)
+        if running:
+            g["running"] += 1
+            g["rate"] += billing
+    ranked = sorted(groups.values(), key=lambda g: g["usage"], reverse=True)
+    total = sum(g["usage"] for g in ranked)
+    top, rest = ranked[:USAGE_GROUPS], ranked[USAGE_GROUPS:]
+    other = None
+    if rest:
+        other = {"jobs": len(rest), "tasks": sum(g["tasks"] for g in rest), "usage": sum(g["usage"] for g in rest),
+                 "rate": sum(g["rate"] for g in rest), "running": sum(g["running"] for g in rest)}
+    return {"at": now, "half_life": half_life, "days": days, "total": total,
+            "rate": sum(g["rate"] for g in ranked), "groups": top, "other": other}

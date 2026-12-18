@@ -68,11 +68,14 @@ editing across many systems at once.
   partitions' busy/idle nodes and CPUs from `sinfo`. A *History* section
   plots fair share and the CPUs and GPUs you had running and pending over
   24 h / 7 d / 30 d, with one crosshair across all charts, so you can see
-  how allocation drives fair share down. Login nodes of the same
+  how allocation drives fair share down, plus the fair share's change per
+  day. *What used your fair share* estimates each job's part of your decayed
+  usage from `sacct` (billing x run time, decayed with the cluster's
+  `PriorityDecayHalfLife`; array tasks grouped). Login nodes of the same
   cluster are merged. Only read-only commands run, as the user, in the
   background: `squeue -u USER` every 30 s, `sshare`/`sinfo` every 2 min,
-  `sacct` every 5 min; *Refresh* asks for all of it right away. Needs
-  client 0.3.0.
+  `sacct` every 5 min (and every 10 min for the usage breakdown); *Refresh* asks for all of it right away. Needs
+  client 0.3.0 (0.3.1 for the usage breakdown).
 * **Down detection**: a system without a heartbeat for 60 s is shown as Down.
 
 ### What the heartbeat measures for the two known problems

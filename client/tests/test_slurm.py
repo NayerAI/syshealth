@@ -1,3 +1,4 @@
+import math
 import subprocess
 from datetime import datetime
 
@@ -97,3 +98,35 @@ def test_no_slurm(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     s = slurm.Slurm("me", lambda *a, **k: None, lambda: str(tmp_path))
     assert s.report() is None
+
+
+def test_parse_config():
+    out = "ClusterName             = hydra\nPriorityDecayHalfLife   = 7-00:00:00\nPriorityFlags           = FAIR_TREE\nPriorityType            = priority/multifactor\n"
+    cfg = slurm.parse_config(out)
+    assert cfg == {"cluster": "hydra", "half_life": 7 * 86400, "type": "priority/multifactor", "flags": "FAIR_TREE"}
+    assert slurm.parse_config("PriorityDecayHalfLife = 00:00:00\n")["half_life"] is None
+
+
+def test_usage_breakdown():
+    now = datetime(2026, 12, 18, 12, 0, 0).timestamp()
+    out = (
+        # two array tasks, one week ago for 1 day each, billing 40
+        "100_1|gpu|COMPLETED|2026-12-11T12:00:00|2026-12-12T12:00:00|40|billing=40,cpu=40,gres/gpu=4|a\n"
+        "100_2|gpu|COMPLETED|2026-12-11T12:00:00|2026-12-12T12:00:00|40|billing=40,cpu=40,gres/gpu=4|a\n"
+        # running for the last hour, no billing in TRES -> CPUs
+        "200|cpu|RUNNING|2026-12-18T11:00:00|Unknown|8|cpu=8,mem=1G|b\n"
+        # pending: no start
+        "300|cpu|PENDING|Unknown|Unknown|8|cpu=8|c\n"
+    )
+    hl = 7 * 86400
+    u = slurm.usage_breakdown(out, now, hl, 28)
+    g = {x["id"]: x for x in u["groups"]}
+    assert set(g) == {"100", "200"}
+    assert g["100"]["tasks"] == 2 and g["100"]["running"] == 0 and g["200"]["running"] == 1 and g["200"]["rate"] == 8
+    lam = math.log(2) / hl
+    one = 40 / lam * (math.exp(-lam * 6 * 86400) - math.exp(-lam * 7 * 86400))
+    assert abs(g["100"]["usage"] - 2 * one) < 1e-6 * one
+    assert abs(g["200"]["usage"] - 8 / lam * (1 - math.exp(-lam * 3600))) < 1e-3
+    assert u["groups"][0]["id"] == "100" and abs(u["total"] - sum(x["usage"] for x in u["groups"])) < 1e-6
+    nodecay = slurm.usage_breakdown(out, now, None, 28)
+    assert {x["id"]: x["usage"] for x in nodecay["groups"]}["200"] == 8 * 3600
